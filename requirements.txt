@@ -1,0 +1,21 @@
+# ==========================================
+# BCI Lab Course Dependencies (Python >=3.11,<3.14)
+# Last Verified: 2026-11-12
+# ==========================================
+
+# Core scientific computing
+numpy>=1.26.0
+scipy>=1.13.0
+
+# BCI Streaming
+pylsl>=1.16.2
+
+# Hardware communication & Input
+pyserial>=3.5
+keyboard>=0.13.5
+colorama>=0.4.6
+
+# Optional: Deep Learning & Advanced EEG Analysis (uncomment if needed, or run `uv sync --extra dl`)
+# mne>=1.11.0
+# torch>=2.4.0
+# braindecode>=1.0.0

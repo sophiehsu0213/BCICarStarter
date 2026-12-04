@@ -1,0 +1,49 @@
+# ==========================================
+# Python Byte-compiled / Cache files
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# ==========================================
+# Virtual Environments & Package Managers
+# ==========================================
+.venv/
+venv/
+env/
+ENV/
+.uv/
+
+# ==========================================
+# Distribution / Packaging
+# ==========================================
+build/
+dist/
+*.egg-info/
+*.egg
+
+# ==========================================
+# IDEs, Editors & Tooling
+# ==========================================
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# ==========================================
+# Operating System Temporary Files
+# ==========================================
+.DS_Store
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+*.swp
+*.swo
+*~
+
+# ==========================================
+# Logs & Test outputs
+# ==========================================
+*.log
+*.tmp
