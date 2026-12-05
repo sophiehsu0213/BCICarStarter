@@ -54,7 +54,9 @@ class SSVEPClassifier:
                 cols += [np.sin(2 * np.pi * h * f * t), np.cos(2 * np.pi * h * f * t)]
             self.refs.append(_orth(np.stack(cols, axis=1)))
 
-    def valid_channels(self, raw: np.ndarray) -> np.ndarray:
+    @staticmethod
+    def valid_channels(raw: np.ndarray) -> np.ndarray:
+        """Per-channel usable mask of a (C, N) window in uV (also used by lab_day's channel check)."""
         x = raw - raw.mean(axis=1, keepdims=True)
         return (x.std(axis=1) > MIN_STD_UV) & (np.ptp(x, axis=1) < MAX_PTP_UV)
 

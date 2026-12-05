@@ -57,6 +57,8 @@ uv pip install --python .venv\Scripts\python.exe -r final\requirements-final.txt
 
 ## 5. 實驗室指令速查（都在 `C:\BCI\BCICarStarter` 執行）
 
+> 實驗室當天照 **[LAB_SOP.md](LAB_SOP.md)** 做：一個指令 `python -m final.lab_day --subject <名字>` 依序完成檢查、錄製、校正、試車。
+
 ```powershell
 .venv\Scripts\python.exe manual_test.py --check-all                    # 車 + EEG 檢查
 .venv\Scripts\python.exe manual_test.py --list-streams                 # 看有哪些 LSL stream（陀螺儀？）

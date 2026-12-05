@@ -281,7 +281,7 @@ def search_rule(scored, labels, prof, max_wrong, max_idle_fp, base, closed=(), m
         r["idle_sd"] = idle_sd
         safe = (r["wrong_ratio"] <= max_wrong and (not has_idle or r["idle_fp_guard_per_min"] <= max_idle_fp)
                 and r["closed_fp_guard"] <= max_closed_fp)
-        r["tier"] = (2 if r["min_class_per_min"] >= min_steps else 1) if safe else 0
+        r["tier"] = (2 if r["min_class_per_min"] >= min_steps - 1e-6 else 1) if safe else 0   # 24.999.. counts as 25
         candidates.append((r["tier"] == 2, r, float(thr), mg, v))
     best = max(candidates, key=lambda c: rule_key(c[1]))
     return best, best[0]
@@ -468,6 +468,7 @@ def main():
     report = {"recording": path.name, "subject": subject, "channels": chans,
               "accuracy_by_window": {cfg_name(w): a for w, (_, a, _, _) in per_window.items()},
               "window_s": wsel[0], "fbcca": wsel[1], "baseline": baseline,
+              "accuracy": acc, "target_acc": args.target_acc, "min_steps": args.min_steps,
               "idle_trials": len(idle_trials),
               "idle_recorded_s": idle_rec_s,
               "confusion": conf.tolist(), "labels": labels, "per_class": per_class,

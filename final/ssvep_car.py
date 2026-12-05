@@ -109,6 +109,7 @@ def main():
     p.add_argument("--mock-car", action="store_true", help="No car: drive the on-screen simulated car")
     p.add_argument("--sim", action="store_true", help="Show the simulated car even with a real car")
     p.add_argument("--windowed", action="store_true", help="Run in a 1280x720 window instead of full screen")
+    p.add_argument("--duration", type=float, default=0.0, help="Quit after this many seconds (0 = until ESC)")
     args = p.parse_args()
 
     prof = load_profile(args.profile)
@@ -163,6 +164,8 @@ def main():
 
             now = time.perf_counter()
             t = now - t0
+            if args.duration and t >= args.duration:
+                running = False
             dt = clock.tick() / 1000.0
             frame_times.append(now)
             if len(frame_times) > 120:
