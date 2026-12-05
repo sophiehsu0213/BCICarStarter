@@ -28,11 +28,11 @@ from final.eeg_source import EEGSource, now  # noqa: E402
 from final import stimulus as st  # noqa: E402
 
 
-def build_plan(labels, reps, cue_s, stim_s, rest_s, eyes_blocks, eyes_s, seed=None):
+def build_plan(labels, reps, cue_s, stim_s, rest_s, eyes_blocks, eyes_s, idle_per_block=2, seed=None):
     rng = random.Random(seed)
     plan = []
     for _ in range(reps):
-        block = list(labels) + ["idle"]
+        block = list(labels) + ["idle"] * idle_per_block
         rng.shuffle(block)
         for lb in block:
             plan += [("cue", lb, cue_s), ("stim", lb, stim_s), ("rest", lb, rest_s)]
@@ -50,6 +50,8 @@ def main():
     p.add_argument("--cue", type=float, default=1.5)
     p.add_argument("--stim", type=float, default=5.0)
     p.add_argument("--rest", type=float, default=2.5)
+    p.add_argument("--idle-per-block", type=int, default=2,
+                   help="'Look at the centre' trials per block (idle baseline / false-trigger data, default 2)")
     p.add_argument("--eyes-blocks", type=int, default=3, help="Eyes closed/open pairs at the end")
     p.add_argument("--eyes", type=float, default=6.0)
     p.add_argument("--stream", default=None)
@@ -64,7 +66,8 @@ def main():
         prof["freqs"] = dict(zip(("left", "forward", "right"), vals))
     labels, freqs = ordered_freqs(prof)
     freq_of = dict(zip(labels, freqs))
-    plan = build_plan(labels, args.reps, args.cue, args.stim, args.rest, args.eyes_blocks, args.eyes)
+    plan = build_plan(labels, args.reps, args.cue, args.stim, args.rest, args.eyes_blocks, args.eyes,
+                      args.idle_per_block)
     total = sum(d for _, _, d in plan)
     print(f"[INFO] {len(plan)} phases, about {total / 60:.1f} min. Targets: {freq_of}")
 
@@ -148,7 +151,8 @@ def main():
             src.add_marker("end", now())
             out = RECORDING_DIR / f"{args.subject}_{time.strftime('%Y%m%d_%H%M%S')}.npz"
             meta = {"subject": args.subject, "freqs": freq_of, "cue_s": args.cue, "stim_s": args.stim,
-                    "rest_s": args.rest, "eyes_s": args.eyes, "aborted": aborted, "mock": args.mock_eeg,
+                    "rest_s": args.rest, "eyes_s": args.eyes, "idle_per_block": args.idle_per_block,
+                    "aborted": aborted, "mock": args.mock_eeg,
                     "profile": prof["name"]}
             try:
                 path = src.stop_recording(out, meta)

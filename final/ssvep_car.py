@@ -33,7 +33,7 @@ from core import CarController  # noqa: E402
 from final.car_driver import SimCar, StepDriver  # noqa: E402
 from final.config import LOG_DIR, load_profile, ordered_freqs  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
-from final.ssvep import Decider, SSVEPClassifier  # noqa: E402
+from final.ssvep import Decider, SSVEPClassifier, baseline_vector  # noqa: E402
 from final import stimulus as st  # noqa: E402
 
 
@@ -46,17 +46,20 @@ class Controller(threading.Thread):
         self.labels, self.freqs = ordered_freqs(prof)
         self.ch_idx = src.channel_index(prof["channels"])
         self.clf = SSVEPClassifier(src.fs, self.freqs, prof["harmonics"], prof["window_s"], prof["fbcca"])
-        self.decider = Decider(self.labels, prof["score_threshold"], prof["margin"], prof["votes"])
+        self.decider = Decider(self.labels, prof["score_threshold"], prof["margin"], prof["votes"],
+                               baseline_vector(prof, self.labels))
         self.armed = False
         self.running = True
-        self.scores = np.zeros(len(self.labels))
+        self.scores = np.zeros(len(self.labels))       # adjusted: raw - idle baseline (what the rule uses)
         self.valid = np.ones(len(self.ch_idx), dtype=bool)
         self.last_decision = ""
         self.last_decision_t = 0.0
         self.log_f = open(log_path, "w", newline="", encoding="utf-8")
         self.log = csv.writer(self.log_f)
+        # score_* = raw classifier scores; adj_* = score - idle baseline (input of the decision rule)
         self.log.writerow(["time", "sample"] + [f"score_{lb}" for lb in self.labels] +
-                          ["valid_ch", "candidate", "votes", "decision", "armed", "executed"])
+                          ["valid_ch", "candidate", "votes", "decision", "armed", "executed"] +
+                          [f"adj_{lb}" for lb in self.labels])
 
     def run(self):
         period = self.prof["update_s"]
@@ -72,7 +75,7 @@ class Controller(threading.Thread):
         scores, valid = self.clf.scores(raw)
         self.valid = valid
         if scores is not None:
-            self.scores = scores
+            self.scores = self.decider.adjust(scores)
         in_refractory = time.time() - self.driver.last_done < self.prof["refractory_s"]
         if self.driver.busy or in_refractory or not self.armed:
             self.decider.reset()
@@ -86,7 +89,9 @@ class Controller(threading.Thread):
         self.log.writerow([f"{time.time():.3f}", end] +
                           [f"{s:.4f}" for s in (scores if scores is not None else [np.nan] * len(self.labels))] +
                           [int(valid.sum()), self.decider.candidate or "", self.decider.count,
-                           decision or "", int(self.armed), int(executed)])
+                           decision or "", int(self.armed), int(executed)] +
+                          [f"{s:.4f}" for s in (self.decider.adjust(scores) if scores is not None
+                                                else [np.nan] * len(self.labels))])
 
     def close(self):
         self.running = False
@@ -186,16 +191,18 @@ def main():
             y = panel_y + big.font.get_linesize() + 6
             bar_w = int(w * 0.18)
             thr = prof["score_threshold"]
+            small.draw(screen, "score - idle baseline  (red line = threshold)", (px, y), st.GREY)
+            y += small.font.get_linesize() + 2
             for lb, s in zip(ctrl.labels, ctrl.scores):
                 small.draw(screen, f"{lb:>7}", (px, y))
                 bx = px + small.font.size("forward  ")[0]
                 pygame.draw.rect(screen, st.GREY, (bx, y + 3, bar_w, 12), 1)
-                fill = min(1.0, s / max(thr * 2, 1e-6))
+                fill = min(1.0, max(0.0, s / max(thr * 2, 1e-6)))
                 col = st.GREEN if lb == ctrl.decider.candidate else st.CYAN
                 screen.fill(col, (bx, y + 3, int(bar_w * fill), 12))
                 tx = bx + int(bar_w * 0.5)
                 pygame.draw.line(screen, st.RED, (tx, y), (tx, y + 18), 2)
-                small.draw(screen, f"{s:.3f}", (bx + bar_w + 8, y))
+                small.draw(screen, f"{s:+.3f}", (bx + bar_w + 8, y))
                 y += small.font.get_linesize() + 2
             n_ok = int(ctrl.valid.sum())
             sig_col = st.WHITE if n_ok == len(ctrl.valid) else (st.YELLOW if n_ok else st.RED)

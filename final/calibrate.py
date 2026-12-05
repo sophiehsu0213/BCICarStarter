@@ -8,12 +8,15 @@ What it does
   1. Channel check (dead / railed / noisy channels).
   2. For each window length: classification accuracy (argmax of FBCCA scores)
      over sliding windows inside the STIM periods, plus the confusion matrix.
-  3. Picks the shortest window reaching --target-acc, then searches
+  3. Idle baseline: each target's mean score over "idle" (look at the centre)
+     trials and REST periods. Decisions use score - baseline, which cancels a
+     target that scores high for no reason (e.g. 9 Hz next to the 10 Hz alpha).
+  4. Picks the shortest window reaching --target-acc, then searches
      (threshold, margin, votes) by replaying the real decision rule over each
-     trial: maximise correct detections while keeping wrong commands and
-     false triggers during "idle" (look at the centre) low.
-  4. Eyes closed vs open alpha ratio (backup paradigm).
-  5. Saves final/profiles/<subject>.json and a JSON report next to the recording.
+     trial: maximise correct detections while keeping wrong commands, false
+     triggers during idle and during eyes-closed blocks low.
+  5. Eyes closed vs open alpha ratio (backup paradigm).
+  6. Saves final/profiles/<subject>.json and a JSON report next to the recording.
 """
 
 import argparse
@@ -63,59 +66,152 @@ def channel_report(rec):
     return rows
 
 
+def _score_span(clf, data, s, e, first_end, step):
+    seq = []
+    for end in range(first_end, e + 1, step):
+        if end - clf.n_need < 0:
+            continue
+        sc, _ = clf.scores(data[:, end - clf.n_need:end])
+        if sc is not None:
+            seq.append(sc)
+    return np.array(seq)
+
+
+def no_flicker_spans(eps):
+    """REST periods, each merged with the CUE that directly follows it (targets not flickering)."""
+    spans = []
+    for i, (kind, _, s, e) in enumerate(eps):
+        if kind != "rest":
+            continue
+        if i + 1 < len(eps) and eps[i + 1][0] == "cue":
+            e = eps[i + 1][3]
+        spans.append((s, e))
+    return spans
+
+
 def score_epochs(rec, eps, ch_idx, labels, freqs, prof, window_s):
-    """Per STIM epoch: (true label, array of score vectors in time order)."""
+    """
+    Raw FBCCA scores, sliding every update_s:
+      stim   : per STIM epoch (incl. "idle" = look at the centre), (true label, (n, K) scores)
+      rest   : windows lying entirely inside REST(+CUE) periods, (n, K) concatenated
+      rest_seqs : the same per period                        [baseline + idle false triggers]
+      closed : per eyes_closed block, (n, K)                 [false-trigger check]
+    """
     fs = rec["fs"]
     clf = SSVEPClassifier(fs, freqs, prof["harmonics"], window_s, prof["fbcca"])
     step = int(prof["update_s"] * fs)
     data = rec["data"][ch_idx].astype(np.float64)
-    out = []
+    stim, closed, rest = [], [], []
     for kind, lb, s, e in eps:
-        if kind != "stim":
-            continue
-        first_end = s + int((ONSET_SKIP_S + window_s) * fs)
-        seq = []
-        for end in range(first_end, e + 1, step):
-            if end - clf.n_need < 0:
-                continue
-            sc, _ = clf.scores(data[:, end - clf.n_need:end])
-            if sc is not None:
-                seq.append(sc)
-        if seq:
-            out.append((lb, np.array(seq)))
-    return out
+        if kind == "stim":
+            seq = _score_span(clf, data, s, e, s + int((ONSET_SKIP_S + window_s) * fs), step)
+            if len(seq):
+                stim.append((lb, seq))
+        elif kind == "eyes_closed":
+            seq = _score_span(clf, data, s, e, s + clf.n_need, step)
+            if len(seq):
+                closed.append(seq)
+    for s, e in no_flicker_spans(eps):
+        seq = _score_span(clf, data, s, e, s + clf.n_need, step)   # whole window (+pad) inside the span
+        if len(seq):
+            rest.append(seq)
+    return {"stim": stim, "closed": closed, "rest_seqs": rest,
+            "rest": np.concatenate(rest) if rest else np.zeros((0, len(labels)))}
 
 
-def accuracy(scored, labels):
+def idle_baseline(sc):
+    """
+    Idle baseline from idle-STIM and REST windows: (mean score per label, n_windows);
+    zeros if there is no idle data.
+    """
+    parts = [seq for lb, seq in sc["stim"] if lb == "idle"] + [sc["rest"]]
+    parts = [p for p in parts if len(p)]
+    if not parts:
+        return np.zeros(sc["rest"].shape[1]), 0
+    allw = np.concatenate(parts)
+    return allw.mean(axis=0), len(allw)
+
+
+def adjust(scores, base):
+    """score - idle baseline, as the online Decider does."""
+    return scores - base
+
+
+def accuracy(scored, labels, base):
+    """Argmax accuracy of the adjusted scores over target trials."""
     lab_idx = {lb: i for i, lb in enumerate(labels)}
     conf = np.zeros((len(labels), len(labels)), dtype=int)
     for lb, seq in scored:
         if lb not in lab_idx:
             continue
-        for pred in seq.argmax(axis=1):
+        for pred in adjust(seq, base).argmax(axis=1):
             conf[lab_idx[lb], pred] += 1
     n = conf.sum()
     return (float(np.trace(conf) / n) if n else 0.0), conf
 
 
-def simulate(scored, labels, thr, margin, votes, update_s):
-    """Replay the online rule over each trial (Decider restarts each trial)."""
-    correct_first = n_target = wrong = total_dec = idle_fp = 0
-    idle_time = target_time = 0.0
-    latencies = []
-    for lb, seq in scored:
-        d = Decider(labels, thr, margin, votes)
-        decs = [(i, d.update(sc)) for i, sc in enumerate(seq)]
-        decs = [(i, x) for i, x in decs if x]
-        dur = len(seq) * update_s
-        if lb == "idle":
-            idle_fp += len(decs)
-            idle_time += dur
+def dead_updates(prof, labels):
+    """
+    Updates skipped after a decision online, per label: the step itself, then settle_s
+    (driver busy) and refractory_s (counted from the end of the step) run in parallel.
+    """
+    return {lb: int(np.ceil((prof["step_s"].get(lb, 0.0) + max(prof["settle_s"], prof["refractory_s"]))
+                            / prof["update_s"])) for lb in labels}
+
+
+def _run(seq, d, dead):
+    """Decisions over one trial, skipping updates while the car would be busy (as online)."""
+    decs, skip_until = [], -1
+    for i, sc in enumerate(seq):
+        if i < skip_until:
+            d.reset()
             continue
+        x = d.update(sc)
+        if x:
+            decs.append((i, x))
+            skip_until = i + 1 + dead.get(x, 0)
+    return decs
+
+
+def simulate(scored, labels, thr, margin, votes, update_s, base, closed=(), dead=None, rest=(), guard=1,
+             guard_delta=0.0):
+    """
+    Replay the online rule (on score - idle baseline) over each trial; the Decider
+    restarts each trial and is paused for `dead` updates after each decision.
+    Idle false triggers are counted over "idle" trials plus `rest` periods; `closed`
+    = eyes-closed blocks, counted separately. The *_guard counts use `guard` fewer
+    votes and a threshold / margin lowered by `guard_delta` (a safety margin: offline
+    idle data is short and its windows overlap, so its rare tail is never seen).
+    """
+    dead = dead or {}
+    correct_first = n_target = wrong = total_dec = 0
+    target_time = 0.0
+    latencies = []
+    cls_ok = {lb: 0 for lb in labels}          # per target: correct decisions, evaluated time
+    cls_t = {lb: 0.0 for lb in labels}
+    v_guard = max(1, votes - guard)
+
+    def fp(seqs):
+        n = sum(len(_run(q, Decider(labels, thr, margin, votes, base), dead)) for q in seqs)
+        ng = sum(len(_run(q, Decider(labels, thr - guard_delta, max(0.0, margin - guard_delta), v_guard, base),
+                          dead)) for q in seqs)
+        return n, ng, sum(len(q) for q in seqs) * update_s
+
+    idle_seqs = [seq for lb, seq in scored if lb == "idle"] + list(rest)
+    idle_fp, idle_fp_guard, idle_time = fp(idle_seqs)
+    closed_fp, closed_fp_guard, closed_time = fp(closed)
+    for lb, seq in scored:
+        if lb == "idle":
+            continue
+        decs = _run(seq, Decider(labels, thr, margin, votes, base), dead)
+        dur = len(seq) * update_s
         n_target += 1
         target_time += dur
         total_dec += len(decs)
         wrong += sum(1 for _, x in decs if x != lb)
+        if lb in cls_ok:
+            cls_ok[lb] += sum(1 for _, x in decs if x == lb)
+            cls_t[lb] += dur
         if decs and decs[0][1] == lb:
             correct_first += 1
             latencies.append(decs[0][0] * update_s)
@@ -123,30 +219,67 @@ def simulate(scored, labels, thr, margin, votes, update_s):
         "detect_rate": correct_first / n_target if n_target else 0.0,
         "wrong_ratio": wrong / total_dec if total_dec else 0.0,
         "decisions_per_min": 60 * total_dec / target_time if target_time else 0.0,
+        "correct_per_min": 60 * (total_dec - wrong) / target_time if target_time else 0.0,
+        "correct_per_min_by_class": {lb: 60 * cls_ok[lb] / cls_t[lb] if cls_t[lb] else 0.0 for lb in labels},
+        "min_class_per_min": min((60 * cls_ok[lb] / cls_t[lb] for lb in labels if cls_t[lb]), default=0.0),
         "idle_fp_per_min": 60 * idle_fp / idle_time if idle_time else float("nan"),
+        "idle_fp": idle_fp,
+        "idle_fp_guard": idle_fp_guard,
+        "idle_fp_guard_per_min": 60 * idle_fp_guard / idle_time if idle_time else float("nan"),
+        "idle_eval_s": idle_time,
+        "closed_fp": closed_fp,
+        "closed_fp_guard": closed_fp_guard,
+        "guard_votes": v_guard,
+        "closed_eval_s": closed_time,
         "first_latency_s": float(np.mean(latencies)) if latencies else float("nan"),
     }
 
 
-def search_rule(scored, labels, prof, max_wrong, max_idle_fp):
-    all_scores = np.concatenate([seq for _, seq in scored])
-    best_vals = np.sort(all_scores, axis=1)[:, -1]
-    thrs = np.unique(np.round(np.quantile(best_vals, np.linspace(0.05, 0.95, 37)), 4))
-    margins = [0.0, 0.005, 0.01, 0.02, 0.03, 0.05, 0.08]
-    votes_list = [2, 3, 4, 5]
-    has_idle = any(lb == "idle" for lb, _ in scored)
+def search_rule(scored, labels, prof, max_wrong, max_idle_fp, base, closed=(), max_closed_fp=0,
+                rest=(), guard=1, guard_sd=0.0):
+    """
+    Grid search on the adjusted scores. Limits: wrong-command share, and idle / eyes-closed
+    false triggers counted with a stricter-than-real rule: `guard` fewer votes, threshold and
+    margin lowered by guard_sd x the idle std of the adjusted score (safety margin).
+    """
+    idle_all = [seq for lb, seq in scored if lb == "idle"] + list(rest)
+    if idle_all:
+        idle_sd = float(adjust(np.concatenate(idle_all), base).std(axis=0).mean())
+    else:   # no idle data: use the spread of the non-best scores during targets
+        sc_all = np.sort(np.concatenate([seq for _, seq in scored]), axis=1)
+        idle_sd = float(sc_all[:, :-1].std())
+    delta = guard_sd * idle_sd
+    # A small grid in units of the idle std: a large grid on a few minutes of data picks
+    # rules that only fit the noise of this recording (validated on separate mock data).
+    thrs = [round(k * idle_sd, 4) for k in (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)]
+    margins = [0.0, round(0.5 * idle_sd, 4), round(idle_sd, 4)]
+    votes_list = [1, 2, 3]
+    has_idle = any(lb == "idle" for lb, _ in scored) or len(rest) > 0
+    dead = dead_updates(prof, labels)
     candidates = []
     for thr, mg, v in itertools.product(thrs, margins, votes_list):
-        r = simulate(scored, labels, float(thr), mg, v, prof["update_s"])
-        ok = r["wrong_ratio"] <= max_wrong and (not has_idle or r["idle_fp_per_min"] <= max_idle_fp)
+        r = simulate(scored, labels, float(thr), mg, v, prof["update_s"], base, closed, dead, rest, guard, delta)
+        r["guard_delta"] = delta
+        r["idle_sd"] = idle_sd
+        ok = (r["wrong_ratio"] <= max_wrong and (not has_idle or r["idle_fp_guard_per_min"] <= max_idle_fp)
+              and r["closed_fp_guard"] <= max_closed_fp)
         candidates.append((ok, r, float(thr), mg, v))
     feasible = [c for c in candidates if c[0]]
     pool = feasible or candidates
-    # most detections first, then fewer errors, then faster
-    key = (lambda c: (c[1]["detect_rate"], -c[1]["wrong_ratio"], -c[1]["first_latency_s"])) if feasible else \
-          (lambda c: (-c[1]["wrong_ratio"] - (c[1]["idle_fp_per_min"] if has_idle else 0) / 10, c[1]["detect_rate"]))
+    # most correct steps per minute for the WEAKEST target while the operator keeps looking
+    # (includes the car's dead time after each step; every direction must work), then
+    # overall steps per minute, then faster first command
+    key = (lambda c: (round(c[1]["min_class_per_min"]), round(c[1]["correct_per_min"]),
+                      -c[1]["first_latency_s"])) if feasible else \
+          (lambda c: (-c[1]["wrong_ratio"] - (c[1]["idle_fp_guard_per_min"] if has_idle else 0) / 10
+                      - c[1]["closed_fp_guard"] / 10, c[1]["detect_rate"]))
     best = max(pool, key=key)
     return best, bool(feasible)
+
+
+def cfg_name(cfg):
+    w, fb = cfg
+    return f"window {w:3.1f}s {'FBCCA' if fb else 'CCA  '}"
 
 
 def main():
@@ -158,6 +291,16 @@ def main():
     p.add_argument("--target-acc", type=float, default=0.90)
     p.add_argument("--max-wrong", type=float, default=0.05, help="Max share of wrong commands")
     p.add_argument("--max-idle-fp", type=float, default=1.0, help="Max false triggers per minute while idle")
+    p.add_argument("--max-closed-fp", type=int, default=0,
+                   help="Max false triggers over all eyes-closed blocks (default 0)")
+    p.add_argument("--guard-votes", type=int, default=1,
+                   help="Idle / eyes-closed limits are checked with this many fewer votes (default 1)")
+    p.add_argument("--guard-sd", type=float, default=0.0,
+                   help="... and with threshold/margin lowered by this many idle stds (default 0)")
+    p.add_argument("--fbcca", choices=("both", "on", "off"), default="both",
+                   help="Try filter-bank CCA, plain CCA, or both (default) and keep the better")
+    p.add_argument("--min-eval-s", type=float, default=2.0,
+                   help="Only search windows leaving this much of each STIM trial to evaluate (default 2)")
     p.add_argument("--no-save", action="store_true")
     args = p.parse_args()
 
@@ -192,21 +335,60 @@ def main():
     stim_s = meta.get("stim_s", 5.0)
 
     # 2. window length
-    print("\n[2] Accuracy (argmax) vs window length")
+    idle_trials = [(s, e) for kind, lb, s, e in eps if kind == "stim" and lb == "idle"]
+    idle_rec_s = sum(e - s for s, e in idle_trials) / fs
+    print(f"\n  Idle (look at the centre) data: {len(idle_trials)} trials, {idle_rec_s:.0f} s recorded"
+          + ("  [few idle trials: false-trigger estimate is rough - record with --idle-per-block 2+]"
+             if idle_rec_s < 40 else ""))
+
+    print("\n[2] Accuracy (argmax of score - idle baseline) vs window length and filter bank")
+    # Configurations = (window length, filter bank on/off). Filter-bank CCA favours targets whose
+    # harmonics fall in the higher sub-bands (12/15 Hz) over low ones (9 Hz), so both are tried.
+    fb_opts = {"both": [True, False], "on": [True], "off": [False]}[args.fbcca]
     per_window = {}
-    for wlen in [float(x) for x in args.windows.split(",")]:
+    for fb, wlen in itertools.product(fb_opts, [float(x) for x in args.windows.split(",")]):
         if wlen + ONSET_SKIP_S > stim_s:
             continue
-        scored = score_epochs(rec, eps, ch_idx, labels, freqs, prof, wlen)
-        acc, conf = accuracy(scored, labels)
-        per_window[wlen] = (scored, acc, conf)
-        print(f"  window {wlen:3.1f}s: accuracy {acc * 100:5.1f}%")
-    if not per_window:
+        sc = score_epochs(rec, eps, ch_idx, labels, freqs, {**prof, "fbcca": fb}, wlen)
+        base_w, n_base = idle_baseline(sc)
+        acc, conf = accuracy(sc["stim"], labels, base_w)
+        per_window[(wlen, fb)] = (sc, acc, conf, base_w)
+        print(f"  {cfg_name((wlen, fb))}: accuracy {acc * 100:5.1f}%   idle baseline "
+              + " ".join(f"{lb} {m:.3f}" for lb, m in zip(labels, base_w))
+              + f"  ({n_base} windows)")
+    if not any(sc["stim"] for sc, *_ in per_window.values()):   # also true if per_window is empty
         raise SystemExit("No STIM epochs found in the recording.")
-    good = [w for w, (_, a, _) in per_window.items() if a >= args.target_acc]
-    wsel = min(good) if good else max(per_window, key=lambda w: (per_window[w][1], -w))
-    scored, acc, conf = per_window[wsel]
-    print(f"  -> window {wsel}s ({acc * 100:.1f}%)" + ("" if good else
+
+    # Window choice: run the decision-rule search for every window that reaches --target-acc
+    # and keep the one whose best rule works best online (argmax accuracy alone ignores
+    # false triggers and how many steps the rule actually produces).
+    # Long windows leave little of each trial to evaluate (stim_s - onset - window), which makes
+    # the false-trigger estimate meaningless, so they are only searched if nothing else qualifies.
+    good = [w for w, (_, a, _, _) in per_window.items() if a >= args.target_acc]
+    evaluable = [w for w in good if stim_s - ONSET_SKIP_S - w[0] >= args.min_eval_s] or good
+    print(f"\n  Rule search per window (accuracy >= {args.target_acc * 100:.0f}%, "
+          f">= {args.min_eval_s:g}s of each trial left to evaluate):")
+    rules = {}
+    for w in (evaluable or list(per_window)):
+        sc_w, _, _, base_w = per_window[w]
+        rules[w] = search_rule(sc_w["stim"], labels, prof, args.max_wrong, args.max_idle_fp,
+                               base_w, sc_w["closed"], args.max_closed_fp, sc_w["rest_seqs"], args.guard_votes,
+                               args.guard_sd)
+        (_, r, t_, m_, v_), f_ = rules[w]
+        print(f"  {cfg_name(w)}: thr {t_:.4f} margin {m_:.3f} votes {v_}  detect {r['detect_rate'] * 100:3.0f}%  "
+              f"{r['correct_per_min']:5.1f} correct steps/min (weakest {r['min_class_per_min']:4.1f})  wrong {r['wrong_ratio'] * 100:4.1f}%  "
+              f"idle fp {r['idle_fp']}/{r['idle_fp_guard']} in {r['idle_eval_s']:.0f}s  "
+              f"closed fp {r['closed_fp']}/{r['closed_fp_guard']}"
+              + ("" if f_ else "  [limits not met]"))
+    feas_w = [w for w in rules if rules[w][1]]
+    if feas_w:
+        wsel = max(feas_w, key=lambda w: (round(rules[w][0][1]["min_class_per_min"]),
+                                          round(rules[w][0][1]["correct_per_min"]), -w[0]))
+    else:
+        wsel = min(good) if good else max(per_window, key=lambda w: (per_window[w][1], -w[0]))
+    sc, acc, conf, base = per_window[wsel]
+    scored = sc["stim"]
+    print(f"  -> {cfg_name(wsel)} ({acc * 100:.1f}%)" + ("" if good else
           f"  [below target {args.target_acc * 100:.0f}% - consider other frequencies / check electrodes]"))
     print("\n  Confusion matrix (rows = true, cols = predicted):")
     print("           " + "".join(f"{lb:>9}" for lb in labels))
@@ -220,11 +402,21 @@ def main():
               f"most, consider swapping their frequencies in the profile.")
 
     # 3. decision rule
-    print("\n[3] Decision rule search (replaying the online rule per trial)")
-    (ok, res, thr, mg, v), feasible = search_rule(scored, labels, prof, args.max_wrong, args.max_idle_fp)
-    print(f"  threshold {thr:.4f}  margin {mg:.3f}  votes {v}")
+    print("\n[3] Decision rule search (replaying the online rule per trial, on score - idle baseline)")
+    (ok, res, thr, mg, v), feasible = rules[wsel] if wsel in rules else \
+        search_rule(scored, labels, prof, args.max_wrong, args.max_idle_fp, base, sc["closed"], args.max_closed_fp,
+                    sc["rest_seqs"], args.guard_votes, args.guard_sd)
+    print(f"  threshold {thr:.4f}  margin {mg:.3f}  votes {v}  (on adjusted score)")
     print(f"  detected {res['detect_rate'] * 100:.0f}% of trials, first command after {res['first_latency_s']:.2f}s, "
-          f"wrong commands {res['wrong_ratio'] * 100:.1f}%, idle false triggers {res['idle_fp_per_min']:.2f}/min")
+          f"wrong commands {res['wrong_ratio'] * 100:.1f}%, {res['correct_per_min']:.1f} correct steps/min")
+    print("  correct steps/min per target: " + ", ".join(
+        f"{lb} {v:.1f}" for lb, v in res["correct_per_min_by_class"].items()))
+    print(f"  idle false triggers {res['idle_fp']} in {res['idle_eval_s']:.0f} s evaluated "
+          f"(idle trials: {idle_rec_s:.0f} s recorded, + rest periods) = {res['idle_fp_per_min']:.2f}/min; "
+          f"eyes closed {res['closed_fp']} in {res['closed_eval_s']:.0f} s")
+    print(f"  safety check ({res['guard_votes']} votes, threshold/margin -{res['guard_delta']:.4f}): "
+          f"idle {res['idle_fp_guard']}, "
+          f"eyes closed {res['closed_fp_guard']} false triggers")
     if not feasible:
         print("  [WARN] No setting met the error limits - picked the safest one. Record again or change frequencies.")
 
@@ -250,12 +442,18 @@ def main():
         print("  (no eyes blocks in this recording)")
 
     # 5. save
-    prof.update({"name": subject, "window_s": wsel, "score_threshold": round(thr, 4), "margin": mg, "votes": v})
+    baseline = {lb: round(float(b), 4) for lb, b in zip(labels, base)}
+    prof.pop("baseline_scale", None)
+    prof.update({"name": subject, "window_s": wsel[0], "fbcca": wsel[1], "baseline": baseline,
+                 "score_threshold": round(thr, 4), "margin": mg, "votes": v})
     if alpha_res:
         prof["alpha_threshold"] = round(alpha_res["threshold"], 4)
     report = {"recording": path.name, "subject": subject, "channels": chans,
-              "accuracy_by_window": {str(w): a for w, (_, a, _) in per_window.items()},
-              "window_s": wsel, "confusion": conf.tolist(), "labels": labels, "per_class": per_class,
+              "accuracy_by_window": {cfg_name(w): a for w, (_, a, _, _) in per_window.items()},
+              "window_s": wsel[0], "fbcca": wsel[1], "baseline": baseline,
+              "idle_trials": len(idle_trials),
+              "idle_recorded_s": idle_rec_s,
+              "confusion": conf.tolist(), "labels": labels, "per_class": per_class,
               "rule": {"threshold": thr, "margin": mg, "votes": v, **res, "met_limits": feasible},
               "alpha": alpha_res}
     rep_path = path.with_name(path.stem + "_calib.json")

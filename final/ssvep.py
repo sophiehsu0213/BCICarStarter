@@ -79,24 +79,40 @@ class SSVEPClassifier:
         return out / self.weights.sum(), valid
 
 
+def baseline_vector(profile: dict, labels: Sequence[str]) -> np.ndarray:
+    """Per-label idle baseline from profile["baseline"] (missing / old profile -> 0)."""
+    base = profile.get("baseline") or {}
+    return np.array([float(base.get(lb, 0.0)) for lb in labels])
+
+
 class Decider:
     """
     Emits a label when the same target wins `votes` consecutive updates with
-    score >= threshold and a lead of >= margin over the runner-up.
+    adjusted score >= threshold and a lead of >= margin over the runner-up, where
+    adjusted score = raw score - baseline[label] and baseline = the label's mean
+    score while the operator looks at the centre (cancels e.g. alpha leaking into
+    9 Hz). Default baseline 0 (= plain raw scores).
     """
 
-    def __init__(self, labels: Sequence[str], threshold: float, margin: float, votes: int):
+    def __init__(self, labels: Sequence[str], threshold: float, margin: float, votes: int,
+                 baseline: Optional[Sequence[float]] = None):
         self.labels = list(labels)
         self.threshold = threshold
         self.margin = margin
         self.votes = max(1, int(votes))
+        self.baseline = np.zeros(len(self.labels)) if baseline is None else np.asarray(baseline, dtype=np.float64)
         self.reset()
 
     def reset(self):
         self.candidate: Optional[str] = None
         self.count = 0
 
+    def adjust(self, scores: np.ndarray) -> np.ndarray:
+        return np.asarray(scores, dtype=np.float64) - self.baseline
+
     def candidate_of(self, scores: np.ndarray) -> Optional[str]:
+        """scores: raw classifier scores (the baseline is subtracted here)."""
+        scores = self.adjust(scores)
         order = np.argsort(scores)[::-1]
         best = scores[order[0]]
         second = scores[order[1]] if len(scores) > 1 else 0.0

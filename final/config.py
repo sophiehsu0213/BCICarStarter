@@ -32,8 +32,12 @@ DEFAULT_PROFILE = {
     "fbcca": True,          # filter-bank CCA (better on short windows)
     "window_s": 2.0,        # EEG analysis window
     "update_s": 0.2,        # classifier update interval
-    # Decision rule on the normalised score (0..1, = squared canonical correlation):
-    "score_threshold": 0.15,  # best score must reach this ...
+    # Per-label mean score while looking at the centre (set by calibrate.py). The
+    # decision rule works on adjusted score = score - baseline[label]; labels
+    # missing here (and profiles without this key) use 0.
+    "baseline": {},
+    # Decision rule on the adjusted score (raw score 0..1 = squared canonical correlation):
+    "score_threshold": 0.15,  # best adjusted score must reach this ...
     "margin": 0.03,           # ... and beat the runner-up by this much ...
     "votes": 3,               # ... for this many consecutive updates
     "refractory_s": 0.5,      # ignore decisions for this long after each step
