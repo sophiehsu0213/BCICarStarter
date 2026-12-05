@@ -235,12 +235,30 @@ def simulate(scored, labels, thr, margin, votes, update_s, base, closed=(), dead
     }
 
 
-def search_rule(scored, labels, prof, max_wrong, max_idle_fp, base, closed=(), max_closed_fp=0,
-                rest=(), guard=1, guard_sd=0.0):
+def rule_key(r):
     """
-    Grid search on the adjusted scores. Limits: wrong-command share, and idle / eyes-closed
-    false triggers counted with a stricter-than-real rule: `guard` fewer votes, threshold and
-    margin lowered by guard_sd x the idle std of the adjusted score (safety margin).
+    Safety-first ranking of a simulated rule (higher is better), also used across windows:
+      1. tier: 2 = error limits met and weakest target fast enough, 1 = limits met only, 0 = neither
+      2. fewest false triggers per minute (idle + eyes closed) with the real rule
+      3. fewest with the stricter safety-check rule (one vote fewer)
+      4. most correct steps/min for the weakest target, then overall
+    A wrong step costs more in the race (off track = +1 min) than a slightly slower one.
+    """
+    t = r["idle_eval_s"] + r["closed_eval_s"]
+    fp_rate = 60 * (r["idle_fp"] + r["closed_fp"]) / t if t else 0.0
+    guard_rate = 60 * (r["idle_fp_guard"] + r["closed_fp_guard"]) / t if t else 0.0
+    return (r["tier"], -round(fp_rate, 2), -round(guard_rate, 2),
+            round(r["min_class_per_min"]), round(r["correct_per_min"]))
+
+
+def search_rule(scored, labels, prof, max_wrong, max_idle_fp, base, closed=(), max_closed_fp=0,
+                rest=(), guard=1, guard_sd=0.0, min_votes=3, min_margin=0.02, min_steps=25.0):
+    """
+    Grid search on the adjusted scores, votes >= min_votes and margin >= min_margin.
+    Limits: wrong-command share, and idle / eyes-closed false triggers counted with a
+    stricter-than-real rule (`guard` fewer votes, threshold and margin lowered by
+    guard_sd x idle std). Ranked by rule_key (safety first); the weakest target must
+    reach min_steps correct steps per minute to be in the top tier.
     """
     idle_all = [seq for lb, seq in scored if lb == "idle"] + list(rest)
     if idle_all:
@@ -252,8 +270,8 @@ def search_rule(scored, labels, prof, max_wrong, max_idle_fp, base, closed=(), m
     # A small grid in units of the idle std: a large grid on a few minutes of data picks
     # rules that only fit the noise of this recording (validated on separate mock data).
     thrs = [round(k * idle_sd, 4) for k in (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)]
-    margins = [0.0, round(0.5 * idle_sd, 4), round(idle_sd, 4)]
-    votes_list = [1, 2, 3]
+    margins = sorted({round(max(min_margin, m), 4) for m in (0.0, 0.5 * idle_sd, idle_sd)})
+    votes_list = [min_votes, min_votes + 1, min_votes + 2]
     has_idle = any(lb == "idle" for lb, _ in scored) or len(rest) > 0
     dead = dead_updates(prof, labels)
     candidates = []
@@ -261,20 +279,12 @@ def search_rule(scored, labels, prof, max_wrong, max_idle_fp, base, closed=(), m
         r = simulate(scored, labels, float(thr), mg, v, prof["update_s"], base, closed, dead, rest, guard, delta)
         r["guard_delta"] = delta
         r["idle_sd"] = idle_sd
-        ok = (r["wrong_ratio"] <= max_wrong and (not has_idle or r["idle_fp_guard_per_min"] <= max_idle_fp)
-              and r["closed_fp_guard"] <= max_closed_fp)
-        candidates.append((ok, r, float(thr), mg, v))
-    feasible = [c for c in candidates if c[0]]
-    pool = feasible or candidates
-    # most correct steps per minute for the WEAKEST target while the operator keeps looking
-    # (includes the car's dead time after each step; every direction must work), then
-    # overall steps per minute, then faster first command
-    key = (lambda c: (round(c[1]["min_class_per_min"]), round(c[1]["correct_per_min"]),
-                      -c[1]["first_latency_s"])) if feasible else \
-          (lambda c: (-c[1]["wrong_ratio"] - (c[1]["idle_fp_guard_per_min"] if has_idle else 0) / 10
-                      - c[1]["closed_fp_guard"] / 10, c[1]["detect_rate"]))
-    best = max(pool, key=key)
-    return best, bool(feasible)
+        safe = (r["wrong_ratio"] <= max_wrong and (not has_idle or r["idle_fp_guard_per_min"] <= max_idle_fp)
+                and r["closed_fp_guard"] <= max_closed_fp)
+        r["tier"] = (2 if r["min_class_per_min"] >= min_steps else 1) if safe else 0
+        candidates.append((r["tier"] == 2, r, float(thr), mg, v))
+    best = max(candidates, key=lambda c: rule_key(c[1]))
+    return best, best[0]
 
 
 def cfg_name(cfg):
@@ -301,7 +311,13 @@ def main():
                    help="Try filter-bank CCA, plain CCA, or both (default) and keep the better")
     p.add_argument("--min-eval-s", type=float, default=2.0,
                    help="Only search windows leaving this much of each STIM trial to evaluate (default 2)")
-    p.add_argument("--no-save", action="store_true")
+    p.add_argument("--min-votes", type=int, default=3,
+                   help="Consecutive votes needed: search only >= this (default 3)")
+    p.add_argument("--min-margin", type=float, default=0.02,
+                   help="Lead over the runner-up: search only >= this (default 0.02)")
+    p.add_argument("--min-steps", type=float, default=25.0,
+                   help="Correct steps/min the weakest target should reach (default 25: >= 3 steps in a 10 s gaze after the window fills)")
+    p.add_argument("--no-save", action="store_true", help="Print only; write no report and no profile")
     args = p.parse_args()
 
     path = Path(args.recording)
@@ -373,19 +389,16 @@ def main():
         sc_w, _, _, base_w = per_window[w]
         rules[w] = search_rule(sc_w["stim"], labels, prof, args.max_wrong, args.max_idle_fp,
                                base_w, sc_w["closed"], args.max_closed_fp, sc_w["rest_seqs"], args.guard_votes,
-                               args.guard_sd)
+                               args.guard_sd, args.min_votes, args.min_margin, args.min_steps)
         (_, r, t_, m_, v_), f_ = rules[w]
         print(f"  {cfg_name(w)}: thr {t_:.4f} margin {m_:.3f} votes {v_}  detect {r['detect_rate'] * 100:3.0f}%  "
               f"{r['correct_per_min']:5.1f} correct steps/min (weakest {r['min_class_per_min']:4.1f})  wrong {r['wrong_ratio'] * 100:4.1f}%  "
               f"idle fp {r['idle_fp']}/{r['idle_fp_guard']} in {r['idle_eval_s']:.0f}s  "
               f"closed fp {r['closed_fp']}/{r['closed_fp_guard']}"
-              + ("" if f_ else "  [limits not met]"))
-    feas_w = [w for w in rules if rules[w][1]]
-    if feas_w:
-        wsel = max(feas_w, key=lambda w: (round(rules[w][0][1]["min_class_per_min"]),
-                                          round(rules[w][0][1]["correct_per_min"]), -w[0]))
-    else:
-        wsel = min(good) if good else max(per_window, key=lambda w: (per_window[w][1], -w[0]))
+              + {2: "", 1: "  [weakest target too slow]", 0: "  [error limits not met]"}[r["tier"]])
+    # same safety-first ranking across windows; ties -> shorter window (less carry-over after
+    # the operator changes target)
+    wsel = max(rules, key=lambda w: (rule_key(rules[w][0][1]), -w[0]))
     sc, acc, conf, base = per_window[wsel]
     scored = sc["stim"]
     print(f"  -> {cfg_name(wsel)} ({acc * 100:.1f}%)" + ("" if good else
@@ -405,7 +418,8 @@ def main():
     print("\n[3] Decision rule search (replaying the online rule per trial, on score - idle baseline)")
     (ok, res, thr, mg, v), feasible = rules[wsel] if wsel in rules else \
         search_rule(scored, labels, prof, args.max_wrong, args.max_idle_fp, base, sc["closed"], args.max_closed_fp,
-                    sc["rest_seqs"], args.guard_votes, args.guard_sd)
+                    sc["rest_seqs"], args.guard_votes, args.guard_sd, args.min_votes, args.min_margin,
+                    args.min_steps)
     print(f"  threshold {thr:.4f}  margin {mg:.3f}  votes {v}  (on adjusted score)")
     print(f"  detected {res['detect_rate'] * 100:.0f}% of trials, first command after {res['first_latency_s']:.2f}s, "
           f"wrong commands {res['wrong_ratio'] * 100:.1f}%, {res['correct_per_min']:.1f} correct steps/min")
@@ -417,8 +431,11 @@ def main():
     print(f"  safety check ({res['guard_votes']} votes, threshold/margin -{res['guard_delta']:.4f}): "
           f"idle {res['idle_fp_guard']}, "
           f"eyes closed {res['closed_fp_guard']} false triggers")
-    if not feasible:
+    if res["tier"] == 0:
         print("  [WARN] No setting met the error limits - picked the safest one. Record again or change frequencies.")
+    elif res["tier"] == 1:
+        print(f"  [WARN] No safe setting reached {args.min_steps:g} steps/min for every target - picked the safest; "
+              f"the weakest target will be slow.")
 
     # 4. alpha
     print("\n[4] Eyes closed vs open (alpha ratio on O1/O2)")
@@ -456,13 +473,15 @@ def main():
               "confusion": conf.tolist(), "labels": labels, "per_class": per_class,
               "rule": {"threshold": thr, "margin": mg, "votes": v, **res, "met_limits": feasible},
               "alpha": alpha_res}
+    if args.no_save:
+        print("\n[INFO] --no-save: no report or profile written.")
+        return
     rep_path = path.with_name(path.stem + "_calib.json")
     with open(rep_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
     print(f"\n[OK] Report: {rep_path}")
-    if not args.no_save:
-        print(f"[OK] Profile saved: {save_profile(prof, subject)}")
-        print(f"     Drive: python -m final.ssvep_car --profile {subject}")
+    print(f"[OK] Profile saved: {save_profile(prof, subject)}")
+    print(f"     Drive: python -m final.ssvep_car --profile {subject}")
 
 
 if __name__ == "__main__":
