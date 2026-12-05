@@ -1,0 +1,226 @@
+"""
+EEG source for the final project: all channels, a global sample counter,
+LSL timestamps and optional recording with event markers.
+
+core/lsl_receiver.py keeps only a short window of selected channels, which is
+enough for the midterm but not for recording calibration data, so this module
+reads the LSL stream itself. In mock mode it synthesises Cygnus-like EEG whose
+SSVEP / alpha content follows `mock_freq` / `mock_eyes_closed`, so the whole
+pipeline (record -> calibrate -> drive) can be tested without a headset.
+"""
+
+import threading
+import time
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+import numpy as np
+from scipy.signal import lfilter
+
+from .config import CYGNUS_CHANNELS
+
+try:
+    from pylsl import StreamInlet, local_clock, proc_clocksync, proc_dejitter, resolve_streams
+    HAS_PYLSL = True
+except ImportError:  # pragma: no cover
+    HAS_PYLSL = False
+    local_clock = time.perf_counter
+
+
+class EEGSource:
+    def __init__(self, stream_name: Optional[str] = None, mock: bool = False,
+                 buffer_s: float = 12.0, mock_fs: int = 1000, resolve_timeout_s: float = 10.0):
+        self.mock = mock
+        self.inlet = None
+        if mock:
+            self.fs = mock_fs
+            self.ch_names: List[str] = list(CYGNUS_CHANNELS)
+            print(f"[INFO] [EEGSource] Mock EEG: {len(self.ch_names)} ch @ {self.fs} Hz")
+        else:
+            self._connect(stream_name, resolve_timeout_s)
+
+        self.n_ch = len(self.ch_names)
+        self.buf_len = int(buffer_s * self.fs)
+        self.buf = np.zeros((self.n_ch, self.buf_len), dtype=np.float32)
+        self.n_total = 0                 # samples received since start
+        self.last_ts = 0.0               # LSL timestamp of the newest sample
+        self.lock = threading.Lock()
+        self.running = False
+        self.thread: Optional[threading.Thread] = None
+
+        # Recording
+        self._rec_chunks: Optional[list] = None
+        self._rec_ts: Optional[list] = None
+        self.markers: List[Tuple[float, str]] = []
+
+        # Mock "intent" (what the simulated user is doing)
+        self.mock_freq: Optional[float] = None
+        self.mock_eyes_closed = False
+        self.mock_ssvep_uv = 2.5         # SSVEP amplitude vs ~10 uV background
+
+    # ------------------------------------------------------------------ setup
+    def _connect(self, stream_name: Optional[str], timeout_s: float):
+        if not HAS_PYLSL:
+            raise RuntimeError("pylsl is not installed (uv pip install -r requirements.txt)")
+        print("[INFO] [EEGSource] Searching for LSL EEG stream ...")
+        deadline = time.time() + timeout_s
+        target = None
+        while time.time() < deadline and target is None:
+            streams = [s for s in resolve_streams(wait_time=1.5) if s.nominal_srate() > 0]
+            for s in streams:
+                print(f"  - {s.name()} | type={s.type()} | {s.nominal_srate():.0f} Hz | {s.channel_count()} ch")
+            if stream_name:
+                target = next((s for s in streams if stream_name.lower() in s.name().lower()
+                               or stream_name.lower() in s.type().lower()), None)
+            else:
+                target = next((s for s in streams if s.type().upper() == "EEG"), None) or \
+                         (streams[0] if streams else None)
+        if target is None:
+            raise RuntimeError("No continuous LSL stream found. Is Cygnus streaming? (or use --mock-eeg)")
+
+        self.inlet = StreamInlet(target, max_buflen=30, processing_flags=proc_clocksync | proc_dejitter)
+        info = self.inlet.info()
+        self.fs = int(round(info.nominal_srate()))
+        names = []
+        ch = info.desc().child("channels").child("channel")
+        while not ch.empty():
+            names.append(ch.child_value("label"))
+            ch = ch.next_sibling()
+        n = info.channel_count()
+        if len(names) != n or not all(names):
+            names = list(CYGNUS_CHANNELS) if n == len(CYGNUS_CHANNELS) else [f"ch{i}" for i in range(n)]
+            print("[WARN] [EEGSource] Stream has no channel labels; assuming", names)
+        self.ch_names = names
+        print(f"[OK] [EEGSource] Locked '{info.name()}' ({self.fs} Hz): {', '.join(names)}")
+
+    def start(self) -> "EEGSource":
+        self.running = True
+        target = self._mock_worker if self.mock else self._lsl_worker
+        self.thread = threading.Thread(target=target, daemon=True)
+        self.thread.start()
+        return self
+
+    def close(self):
+        self.running = False
+        if self.thread:
+            self.thread.join(timeout=1.0)
+        if self.inlet is not None:
+            try:
+                self.inlet.close_stream()
+            except Exception:
+                pass
+
+    # ---------------------------------------------------------------- workers
+    def _push(self, chunk: np.ndarray, ts: np.ndarray):
+        """chunk: (n_ch, k) float32, ts: (k,) LSL timestamps."""
+        k = chunk.shape[1]
+        with self.lock:
+            if k >= self.buf_len:
+                self.buf[:] = chunk[:, -self.buf_len:]
+            else:
+                self.buf[:, :-k] = self.buf[:, k:]
+                self.buf[:, -k:] = chunk
+            self.n_total += k
+            self.last_ts = float(ts[-1])
+            if self._rec_chunks is not None:
+                self._rec_chunks.append(chunk.copy())
+                self._rec_ts.append(np.asarray(ts, dtype=np.float64))
+
+    def _lsl_worker(self):
+        while self.running:
+            try:
+                samples, ts = self.inlet.pull_chunk(timeout=0.05, max_samples=256)
+            except Exception as e:
+                print(f"\n[WARN] [EEGSource] pull_chunk failed: {e}")
+                time.sleep(0.05)
+                continue
+            if samples:
+                self._push(np.asarray(samples, dtype=np.float32).T, np.asarray(ts))
+            else:
+                time.sleep(0.003)
+
+    def _mock_worker(self):
+        fs, n_ch = self.fs, self.n_ch
+        rng = np.random.default_rng()
+        idx = {name: i for i, name in enumerate(self.ch_names)}
+        offsets = np.array([-61000, 375000, 375000, 375000, -52000, -48000, -55000, -50000],
+                           dtype=np.float64)[:n_ch]
+        railed = [idx[c] for c in ("Fp2", "T7", "T8") if c in idx]   # as in the real recording
+        occ_gain = {"O1": 1.0, "O2": 1.0, "Pz": 0.7}
+        ar_zi = np.zeros((n_ch, 1))
+        t0 = local_clock()
+        made = 0
+        while self.running:
+            due = int((local_clock() - t0) * fs) - made
+            if due < 10:
+                time.sleep(0.005)
+                continue
+            n = np.arange(made, made + due)
+            t = n / fs
+            # 1/f-ish background (~10 uV) + 60 Hz mains
+            white = rng.normal(0, 3.0, size=(n_ch, due))
+            bg, ar_zi = lfilter([1.0], [1.0, -0.95], white, axis=1, zi=ar_zi)
+            x = bg + 4.0 * np.sin(2 * np.pi * 60.0 * t)
+            alpha_amp = 15.0 if self.mock_eyes_closed else 2.0
+            f = self.mock_freq
+            for name, g in occ_gain.items():
+                if name not in idx:
+                    continue
+                i = idx[name]
+                x[i] += g * alpha_amp * np.sin(2 * np.pi * 10.0 * t + i)
+                if f and not self.mock_eyes_closed:
+                    a = g * self.mock_ssvep_uv
+                    x[i] += a * np.sin(2 * np.pi * f * t + 0.3 * i) + 0.5 * a * np.sin(4 * np.pi * f * t + 0.6 * i)
+            x += offsets[:, None]
+            x[railed] = 375000.0
+            self._push(x.astype(np.float32), t0 + t)
+            made += due
+
+    # ----------------------------------------------------------------- access
+    def channel_index(self, names: Sequence[str]) -> List[int]:
+        missing = [n for n in names if n not in self.ch_names]
+        if missing:
+            raise ValueError(f"Channels {missing} not in stream {self.ch_names}")
+        return [self.ch_names.index(n) for n in names]
+
+    def latest(self, n_samples: int, ch_idx: Optional[Sequence[int]] = None):
+        """Return (data[C, n_samples] float64, global index of newest sample) or (None, -1)."""
+        with self.lock:
+            if self.n_total < n_samples:
+                return None, -1
+            data = self.buf[:, -n_samples:] if ch_idx is None else self.buf[list(ch_idx), -n_samples:]
+            return data.astype(np.float64), self.n_total - 1
+
+    # -------------------------------------------------------------- recording
+    def start_recording(self):
+        with self.lock:
+            self._rec_chunks, self._rec_ts = [], []
+            self.markers = []
+
+    def add_marker(self, label: str, t: Optional[float] = None):
+        self.markers.append((local_clock() if t is None else t, label))
+
+    def stop_recording(self, path: Path, meta: Optional[dict] = None) -> Path:
+        with self.lock:
+            chunks, ts = self._rec_chunks, self._rec_ts
+            self._rec_chunks = self._rec_ts = None
+        if not chunks:
+            raise RuntimeError("Nothing was recorded")
+        data = np.concatenate(chunks, axis=1)
+        stamps = np.concatenate(ts)
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        import json
+        np.savez_compressed(
+            path, data=data, timestamps=stamps, fs=self.fs,
+            ch_names=np.array(self.ch_names),
+            marker_times=np.array([m[0] for m in self.markers], dtype=np.float64),
+            marker_labels=np.array([m[1] for m in self.markers]),
+            meta=json.dumps(meta or {}),
+        )
+        return path
+
+
+def now() -> float:
+    """Clock shared with LSL timestamps (use for markers)."""
+    return local_clock()

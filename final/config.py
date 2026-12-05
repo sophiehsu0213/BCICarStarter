@@ -1,0 +1,86 @@
+"""
+Shared settings and per-operator profiles for the final BCI car competition.
+
+A profile is a JSON file in final/profiles/<name>.json holding everything that is
+tuned per operator (thresholds, window length, step sizes). Missing keys fall back
+to DEFAULT_PROFILE, so a profile only needs the values that differ.
+"""
+
+import copy
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+PROFILE_DIR = ROOT / "profiles"
+RECORDING_DIR = ROOT / "recordings"
+LOG_DIR = ROOT / "logs"
+
+# Channel order of the lab's Cygnus headset (see starter_car.py notes)
+CYGNUS_CHANNELS = ("Fp1", "Fp2", "T7", "T8", "O1", "O2", "Fz", "Pz")
+
+# Control classes and the Arduino car command each one sends
+LABELS = ("left", "forward", "right")
+CAR_CMD = {"forward": "1", "left": "3", "right": "4"}
+
+DEFAULT_PROFILE = {
+    "name": "default",
+    # Flicker frequency (Hz) of each on-screen target. Avoid pairs where one is a
+    # harmonic of another (e.g. 7.5 & 15), and avoid 10 Hz (alpha band).
+    "freqs": {"left": 9.0, "forward": 12.0, "right": 15.0},
+    "channels": ["O1", "O2", "Pz"],
+    "harmonics": 3,
+    "fbcca": True,          # filter-bank CCA (better on short windows)
+    "window_s": 2.0,        # EEG analysis window
+    "update_s": 0.2,        # classifier update interval
+    # Decision rule on the normalised score (0..1, = squared canonical correlation):
+    "score_threshold": 0.15,  # best score must reach this ...
+    "margin": 0.03,           # ... and beat the runner-up by this much ...
+    "votes": 3,               # ... for this many consecutive updates
+    "refractory_s": 0.5,      # ignore decisions for this long after each step
+    # Step control: each decision drives the car for a fixed time, then STOP
+    "step_s": {"forward": 0.6, "left": 0.35, "right": 0.35},
+    "settle_s": 0.3,          # pause after a step before the next one may start
+}
+
+
+def _merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def profile_path(name: str) -> Path:
+    p = Path(name)
+    if p.suffix == ".json" or p.exists():
+        return p
+    return PROFILE_DIR / f"{name}.json"
+
+
+def load_profile(name: str = "default") -> dict:
+    path = profile_path(name)
+    if not path.exists():
+        if name != "default":
+            print(f"[WARN] Profile '{path}' not found, using built-in defaults.")
+        return copy.deepcopy(DEFAULT_PROFILE)
+    with open(path, encoding="utf-8") as f:
+        prof = _merge(DEFAULT_PROFILE, json.load(f))
+    print(f"[INFO] Loaded profile: {path}")
+    return prof
+
+
+def save_profile(profile: dict, name: str) -> Path:
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    path = profile_path(name)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(profile, f, indent=2, ensure_ascii=False)
+    return path
+
+
+def ordered_freqs(profile: dict):
+    """Labels and frequencies in LABELS order (the classifier's class order)."""
+    labels = [lb for lb in LABELS if lb in profile["freqs"]]
+    return labels, [float(profile["freqs"][lb]) for lb in labels]
