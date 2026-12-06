@@ -134,7 +134,18 @@ def main():
     big, small = st.Text(max(18, h // 30)), st.Text(max(14, h // 48))
     sim_area = pygame.Rect(0, 0, int(w * 0.34), int(h * 0.36))
     sim_area.midbottom = (w // 2, h - 10)
-    panel_y = rects["forward"].bottom + 20
+    label_gap = 8                                          # target label is drawn at rect.bottom + label_gap
+    panel_y = rects["forward"].bottom + label_gap + big.font.get_linesize() + 8   # below the FORWARD label
+    # fixation cross (where to look to keep the car still) at the targets' mid-height; the status
+    # panel is split around it - score bars on its left, status text on its right - so no text
+    # sits where the operator looks
+    cx, cy = w // 2, int(h * 0.55)
+    gap = 60                                               # clear space on each side of the cross
+    px = rects["left"].right + 40                          # left column (score bars)
+    bx = px + small.font.size("forward  ")[0]
+    val_w = small.font.size("+0.000")[0]
+    bar_w = max(40, min(int(w * 0.18), cx - gap - 8 - val_w - bx))
+    rx = cx + gap                                          # right column (status)
 
     clock = pygame.time.Clock()
     t0 = time.perf_counter()
@@ -177,28 +188,24 @@ def main():
             for lb, r in rects.items():
                 st.draw_target(screen, r, freq_of[lb], t)
                 active = driver.current == lb
-                big.draw(screen, f"{lb.upper()}  {freq_of[lb]:g}Hz", (r.centerx, r.bottom + 8),
+                big.draw(screen, f"{lb.upper()}  {freq_of[lb]:g}Hz", (r.centerx, r.bottom + label_gap),
                          st.GREEN if active else st.WHITE, "midtop")
                 if active:
                     pygame.draw.rect(screen, st.GREEN, r.inflate(16, 16), 4)
-            # fixation cross: where to look when you want the car to stay still
-            cx, cy = w // 2, int(h * 0.55)
             pygame.draw.line(screen, st.GREY, (cx - 12, cy), (cx + 12, cy), 2)
             pygame.draw.line(screen, st.GREY, (cx, cy - 12), (cx, cy + 12), 2)
 
             # status panel
-            px = rects["left"].right + 40
             fps = (len(frame_times) - 1) / (frame_times[-1] - frame_times[0]) if len(frame_times) > 10 else 0
             armed_txt = "ARMED" if ctrl.armed else "DISARMED (SPACE to arm)"
             big.draw(screen, armed_txt, (w // 2, panel_y), st.GREEN if ctrl.armed else st.YELLOW, "midtop")
-            y = panel_y + big.font.get_linesize() + 6
-            bar_w = int(w * 0.18)
+            y = y0 = panel_y + big.font.get_linesize() + 6
+            row = small.font.get_linesize() + 2
             thr = prof["score_threshold"]
-            small.draw(screen, "score - idle baseline  (red line = threshold)", (px, y), st.GREY)
-            y += small.font.get_linesize() + 2
+            small.draw(screen, "score - baseline, red = threshold", (px, y), st.GREY)
+            y += row
             for lb, s in zip(ctrl.labels, ctrl.scores):
                 small.draw(screen, f"{lb:>7}", (px, y))
-                bx = px + small.font.size("forward  ")[0]
                 pygame.draw.rect(screen, st.GREY, (bx, y + 3, bar_w, 12), 1)
                 fill = min(1.0, max(0.0, s / max(thr * 2, 1e-6)))
                 col = st.GREEN if lb == ctrl.decider.candidate else st.CYAN
@@ -206,13 +213,17 @@ def main():
                 tx = bx + int(bar_w * 0.5)
                 pygame.draw.line(screen, st.RED, (tx, y), (tx, y + 18), 2)
                 small.draw(screen, f"{s:+.3f}", (bx + bar_w + 8, y))
-                y += small.font.get_linesize() + 2
+                y += row
             n_ok = int(ctrl.valid.sum())
             sig_col = st.WHITE if n_ok == len(ctrl.valid) else (st.YELLOW if n_ok else st.RED)
-            small.draw(screen, f"signal {n_ok}/{len(ctrl.valid)} ch  votes {ctrl.decider.count}/{prof['votes']}"
-                               f"  steps {driver.n_steps}  {fps:4.0f} fps", (px, y + 4), sig_col)
+            y = y0
+            for txt, col in ((f"signal {n_ok}/{len(ctrl.valid)} ch", sig_col),
+                             (f"votes {ctrl.decider.count}/{prof['votes']}", st.WHITE),
+                             (f"steps {driver.n_steps}", st.WHITE), (f"{fps:4.0f} fps", st.GREY)):
+                small.draw(screen, txt, (rx, y), col)
+                y += row
             if time.time() - ctrl.last_decision_t < 1.0:
-                big.draw(screen, f"-> {ctrl.last_decision.upper()}", (w // 2, y + 30), st.GREEN, "midtop")
+                big.draw(screen, f"-> {ctrl.last_decision.upper()}", (rx, y + 4), st.GREEN)
             if args.mock_eeg:
                 gaze = "eyes closed" if src.mock_eyes_closed else (mock_gaze or "centre")
                 small.draw(screen, f"[MOCK EEG] gaze: {gaze}   (A/W/D/S, C)", (10, h - 26), st.YELLOW)
