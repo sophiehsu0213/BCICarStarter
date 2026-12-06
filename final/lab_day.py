@@ -1,5 +1,5 @@
 """
-Lab day, one command: channel check -> record -> calibrate -> test drive.
+Lab day, one command: channel check -> record -> calibrate -> verify -> test drive.
 
 Run from the repository root:
   python -m final.lab_day --subject alice                       # real headset + car
@@ -9,7 +9,7 @@ Run from the repository root:
   python -m final.lab_day --subject alice --mode hybrid --turns ssvep   # clench forward, SSVEP turns
 
 Between steps: Enter = run the step, s = skip it, q = quit.
-Each step calls the existing tools (record_session, calibrate, ssvep_car) as
+Each step calls the existing tools (record_session, calibrate, online_check, ssvep_car) as
 subprocesses, so what runs here is exactly what runs when they are used alone.
 """
 
@@ -24,12 +24,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # allow `python final/lab_day.py`
 
-from final.config import RECORDING_DIR, load_profile, ordered_freqs  # noqa: E402
+from final.config import LOG_DIR, RECORDING_DIR, load_profile, ordered_freqs  # noqa: E402
 from final.record_session import build_plan  # noqa: E402
 
-STEPS = ("check", "record", "calibrate", "drive")
+STEPS = ("check", "record", "calibrate", "verify", "drive")
 TITLES = {"check": "連線與通道檢查", "record": "錄製校正資料", "calibrate": "校正（算門檻、存設定檔）",
-          "drive": "試車"}
+          "verify": "驗證（畫面提示＋自動對答案）", "drive": "試車"}
 # record_session parameters used here (passed explicitly so the time estimate matches the run)
 REC = {"reps": 5, "cue": 1.5, "stim": 5.0, "rest": 2.5, "eyes_blocks": 3, "eyes": 6.0, "idle_per_block": 2}
 CHECK_S = 3.0          # seconds of EEG judged by the channel check
@@ -57,7 +57,7 @@ def ask(msg: str, args) -> str:
 
 
 def header(i: int, step: str):
-    print("\n" + "=" * 64 + f"\n 步驟 {i + 1}/4：{TITLES[step]}\n" + "=" * 64)
+    print("\n" + "=" * 64 + f"\n 步驟 {i + 1}/{len(STEPS)}：{TITLES[step]}\n" + "=" * 64)
 
 
 def run_module(module: str, *argv: str) -> int:
@@ -278,6 +278,42 @@ def summarize(rep: dict):
 
 
 # ---------------------------------------------------------------- step 4
+def step_verify(args, ctx) -> bool:
+    argv = ["--mode", args.mode, "--profile", args.subject]
+    if args.mode == "hybrid":
+        argv += ["--turns", args.turns]
+        print("  約 3 分鐘：咬牙／眨兩下／眨三下各 5 次（嗶聲後 5 秒內做一次），再測放鬆、說話、吞口水、轉頭的誤觸。")
+    else:
+        print("  約 4 分鐘：依紅框注視 LEFT／FORWARD／RIGHT 各 5 次（每次 8 秒），注視中央 30 秒 ×2，閉眼 10 秒。")
+    print("  車不會動；每一步都和提示比對，最後印出命中率、錯誤、誤觸、延遲。")
+    if args.stream:
+        argv += ["--stream", args.stream]
+    if args.mock_eeg:
+        argv.append("--mock-eeg")
+    if args.mock_eeg or args.yes:
+        argv.append("--autostart")
+    else:
+        print("  視窗出現後按 SPACE 開始；ESC 可提早結束（已做的部分照樣計分）。")
+    if args.windowed:
+        argv.append("--windowed")
+    pattern = f"check_{args.subject}_{args.mode}_*.json"
+    before = set(LOG_DIR.glob(pattern))
+    code = run_module("online_check", *argv)
+    new = sorted(set(LOG_DIR.glob(pattern)) - before, key=lambda q: q.stat().st_mtime)
+    if code != 0 or not new:
+        print(f"  [錯誤] 驗證沒有完成（exit {code}）。")
+        return False
+    rep = json.loads(new[-1].read_text(encoding="utf-8"))
+    print("\n" + "-" * 64 + "\n  驗證結果：" + rep["summary_line"])
+    if not rep["summary"]["ready"]:
+        print("  建議：" + ("咬牙用力、眨眼明確後重做混合式錄製；或改用 SSVEP。" if args.mode == "hybrid" else
+                         "換頻率重錄（--freqs 8,12,15 或 12,15,20）、檢查 O1/O2/Pz；或改用混合式備案。"))
+    print(f"  詳細：{new[-1]}")
+    print("-" * 64)
+    return True
+
+
+# ---------------------------------------------------------------- step 5
 def step_drive(args, ctx) -> bool:
     base = ["--profile", args.subject]
     module = "hybrid_car" if args.mode == "hybrid" else "ssvep_car"
@@ -312,11 +348,12 @@ def step_drive(args, ctx) -> bool:
         car = "ask"
 
 
-RUN = {"check": step_check, "record": step_record, "calibrate": step_calibrate, "drive": step_drive}
+RUN = {"check": step_check, "record": step_record, "calibrate": step_calibrate, "verify": step_verify,
+       "drive": step_drive}
 
 
 def main():
-    p = argparse.ArgumentParser(description="Lab day: check -> record -> calibrate -> drive")
+    p = argparse.ArgumentParser(description="Lab day: check -> record -> calibrate -> verify -> drive")
     p.add_argument("--subject", required=True, help="Operator name (profile final/profiles/<subject>.json)")
     p.add_argument("--mode", choices=("ssvep", "hybrid"), default="ssvep",
                    help="ssvep (default) or hybrid backup (jaw clench + blink combos)")
