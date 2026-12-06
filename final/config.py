@@ -44,6 +44,22 @@ DEFAULT_PROFILE = {
     # Step control: each decision drives the car for a fixed time, then STOP
     "step_s": {"forward": 0.6, "left": 0.35, "right": 0.35},
     "settle_s": 0.3,          # pause after a step before the next one may start
+    # Hybrid backup (final/hybrid_car.py): jaw clench (EMG) and blink combos (EOG on Fp1).
+    # Thresholds are set per operator by final/hybrid_calibrate.py.
+    "hybrid": {
+        "actions": {"clench": "forward", "blink2": "left", "blink3": "right"},  # others: no action
+        "clench_band": [30.0, 200.0],  # Hz, EMG band (60 Hz and harmonics are notched out)
+        "clench_uv": 6.0,              # 2nd-largest in-band RMS over the usable channels must exceed this ...
+        "clench_min_s": 0.3,           # ... for this long = one clench (one step)
+        "clench_release_s": 0.2,       # below threshold this long before the next clench counts
+        "blink_channel": "Fp1",
+        "blink_uv": 80.0,              # blink peak height on the low-passed blink channel
+        "combo_gap_s": 0.7,            # blinks closer than this belong to the same combo
+        "blink_guard_s": 0.3,          # blinks this close to EMG activity are ignored (a clench smears into Fp1),
+        "blink_guard_level": 1.0,      # ... where EMG activity = level >= this fraction of clench_uv
+                                       # (lower values fall into the resting EMG range and veto real blinks)
+        "update_s": 0.05,
+    },
 }
 
 

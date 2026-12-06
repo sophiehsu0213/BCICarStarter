@@ -5,6 +5,8 @@ Run from the repository root:
   python -m final.lab_day --subject alice                       # real headset + car
   python -m final.lab_day --subject alice --from calibrate      # already recorded
   python -m final.lab_day --subject labtest --mock-eeg --mock-car --yes --drive-s 10   # no hardware
+  python -m final.lab_day --subject alice --mode hybrid         # backup: jaw clench + blinks
+  python -m final.lab_day --subject alice --mode hybrid --turns ssvep   # clench forward, SSVEP turns
 
 Between steps: Enter = run the step, s = skip it, q = quit.
 Each step calls the existing tools (record_session, calibrate, ssvep_car) as
@@ -64,8 +66,12 @@ def run_module(module: str, *argv: str) -> int:
     return subprocess.call(cmd, cwd=str(Path(__file__).resolve().parent.parent))
 
 
-def latest_recording(subject: str):
-    recs = sorted(RECORDING_DIR.glob(f"{subject}_*.npz"), key=lambda p: p.stat().st_mtime)
+def latest_recording(subject: str, hybrid: bool = False):
+    """Newest SSVEP recording of the subject, or (hybrid=True) newest hybrid_calibrate recording."""
+    hyb = f"{subject}_hybrid_"
+    recs = [p for p in RECORDING_DIR.glob(f"{hyb if hybrid else subject + '_'}*.npz")
+            if hybrid or not p.name.startswith(hyb)]
+    recs.sort(key=lambda p: p.stat().st_mtime)
     return recs[-1] if recs else None
 
 
@@ -108,23 +114,78 @@ def step_check(args, ctx) -> bool:
         print(f"  {name:<6}{sd:12.1f}{pp:14.1f}   {'好' if ok else '壞'}")
     ctx["good_channels"] = [n for n, ok in zip(src.ch_names, good) if ok]
 
-    need_ch = load_profile(args.subject)["channels"]
+    prof = load_profile(args.subject)
+    if args.mode == "hybrid":   # blinks on Fp1; clench needs >= 2 usable channels; mode B also SSVEP's
+        need_ch = [prof["hybrid"]["blink_channel"]] + (prof["channels"] if args.turns == "ssvep" else [])
+        if len(ctx["good_channels"]) < 2:
+            print("\n  [警告] 可用通道少於 2 個，咬牙偵測需要至少 2 個通道一致。")
+    else:
+        need_ch = prof["channels"]
     bad = [c for c in need_ch if c not in ctx["good_channels"]]
     if bad:
         print("\n" + "!" * 64)
-        print(f"  [警告] SSVEP 用的通道 {', '.join(bad)} 是壞的！")
+        print(f"  [警告] 需要的通道 {', '.join(bad)} 是壞的！")
         print("  -> 補導電膠、壓緊電極、檢查參考/接地電極，再重做這一步。")
         print("!" * 64)
         if ask("  要繼續嗎？ y = 仍繼續、Enter = 停下來（修好後用 --from check 重做）： ", args) != "y" \
                 and not args.yes:
             raise Quit()
     else:
-        print(f"\n  [OK] SSVEP 通道 {', '.join(need_ch)} 都正常。")
+        print(f"\n  [OK] 需要的通道 {', '.join(need_ch)} 都正常。")
     return True
 
 
 # ---------------------------------------------------------------- step 2
+def hybrid_argv(args):
+    argv = ["--subject", args.subject]
+    if args.stream:
+        argv += ["--stream", args.stream]
+    if args.mock_eeg:
+        argv.append("--mock-eeg")
+    if args.mock_eeg or args.yes:
+        argv.append("--autostart")
+    if args.windowed:
+        argv.append("--windowed")
+    return argv
+
+
+def step_record_hybrid(args, ctx) -> bool:
+    print("  約 2 分鐘：放鬆 20 秒 → 咬牙 ×5 → 眨兩下 ×5 → 眨三下 ×5 → 自然眨眼 30 秒（依畫面提示，嗶聲時做）。")
+    print("  錄完會直接算門檻並存設定檔。")
+    before = latest_recording(args.subject, hybrid=True)
+    code = run_module("hybrid_calibrate", *hybrid_argv(args))
+    rec = latest_recording(args.subject, hybrid=True)
+    if code != 0 or rec is None or rec == before:
+        print(f"  [錯誤] 錄製／校正沒有完成（exit {code}）。")
+        return False
+    ctx["recording"], ctx["calibrated"] = rec, True
+    return summarize_hybrid(rec)
+
+
+def summarize_hybrid(rec) -> bool:
+    rep_path = Path(rec).with_name(Path(rec).stem + "_calib.json")
+    if not rep_path.exists():
+        print("  [錯誤] 沒有校正報告。")
+        return False
+    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    hp, chk = rep["hybrid"], rep["check"]
+    print("\n" + "-" * 64 + "\n  混合式校正摘要")
+    print(f"  咬牙門檻 {hp['clench_uv']:.1f} uV（靜止 {rep['noise_uv']:.1f}、最弱咬牙 "
+          f"{min(rep['clench_levels'] or [float('nan')]):.1f}）；眨眼門檻 {hp['blink_uv']:.0f} uV；"
+          f"連眨間隔 ≤ {hp['combo_gap_s']:.2f} 秒")
+    for k in ("clench", "blink2", "blink3"):
+        r = chk[k]
+        print(f"  {k:>7} → {hp['actions'].get(k) or '-':>7}：{r['hit']}/{r['trials']} 偵測到、錯 {r['wrong']}")
+    print(f"  非指令時段誤觸 {chk['false']['count']} 次 / {chk['false']['seconds']:.0f} 秒")
+    print("  [OK] 可以試車。" if rep["ok"] else
+          "  [未達標] 建議重錄：咬牙用力一點、眨眼要明確；檢查 Fp1 與參考電極接觸。")
+    print("-" * 64)
+    return True
+
+
 def step_record(args, ctx) -> bool:
+    if args.mode == "hybrid":
+        return step_record_hybrid(args, ctx)
     prof = load_profile(args.subject)
     labels, freqs = ordered_freqs(prof)
     if args.freqs:
@@ -163,6 +224,16 @@ def step_record(args, ctx) -> bool:
 
 # ---------------------------------------------------------------- step 3
 def step_calibrate(args, ctx) -> bool:
+    if args.mode == "hybrid":
+        if ctx.get("calibrated"):
+            print("  錄製步驟已經算好門檻並存檔，不用再做。")
+            return True
+        rec = Path(args.recording) if args.recording else latest_recording(args.subject, hybrid=True)
+        if rec is None or not Path(rec).exists():
+            print(f"  [錯誤] 找不到 {args.subject} 的混合式錄製檔（final/recordings/{args.subject}_hybrid_*.npz）。")
+            return False
+        code = run_module("hybrid_calibrate", "--subject", args.subject, "--recording", str(rec))
+        return code == 0 and summarize_hybrid(rec)
     rec = Path(args.recording) if args.recording else ctx.get("recording") or latest_recording(args.subject)
     if rec is None or not Path(rec).exists():
         print(f"  [錯誤] 找不到 {args.subject} 的錄製檔（final/recordings/{args.subject}_*.npz）；"
@@ -209,6 +280,9 @@ def summarize(rep: dict):
 # ---------------------------------------------------------------- step 4
 def step_drive(args, ctx) -> bool:
     base = ["--profile", args.subject]
+    module = "hybrid_car" if args.mode == "hybrid" else "ssvep_car"
+    if args.mode == "hybrid":
+        base += ["--turns", args.turns]
     if args.mock_eeg:
         base.append("--mock-eeg")
     if args.windowed:
@@ -228,11 +302,11 @@ def step_drive(args, ctx) -> bool:
         else:
             mode = car
         if mode == "sim":
-            code = run_module("ssvep_car", *base, "--mock-car", "--sim")
+            code = run_module(module, *base, "--mock-car", "--sim")
         else:
-            code = run_module("ssvep_car", *base, *(["--port", args.port] if args.port else []))
+            code = run_module(module, *base, *(["--port", args.port] if args.port else []))
         if code != 0:
-            print(f"  [錯誤] ssvep_car 結束碼 {code}；若是車子連不上，確認藍牙已配對、COM port 正確（--port）。")
+            print(f"  [錯誤] {module} 結束碼 {code}；若是車子連不上，確認藍牙已配對、COM port 正確（--port）。")
         if car != "ask" or args.yes:
             return code == 0
         car = "ask"
@@ -244,6 +318,10 @@ RUN = {"check": step_check, "record": step_record, "calibrate": step_calibrate, 
 def main():
     p = argparse.ArgumentParser(description="Lab day: check -> record -> calibrate -> drive")
     p.add_argument("--subject", required=True, help="Operator name (profile final/profiles/<subject>.json)")
+    p.add_argument("--mode", choices=("ssvep", "hybrid"), default="ssvep",
+                   help="ssvep (default) or hybrid backup (jaw clench + blink combos)")
+    p.add_argument("--turns", choices=("blink", "ssvep"), default="blink",
+                   help="Hybrid only: turn with blink combos (default) or SSVEP (mode B)")
     p.add_argument("--from", dest="start", choices=STEPS, default="check", help="Start at this step")
     p.add_argument("--recording", default=None, help="Recording to calibrate (default: newest of the subject)")
     p.add_argument("--freqs", default=None, help="Record with these frequencies left,forward,right, e.g. 8,12,15")
@@ -259,6 +337,8 @@ def main():
     args = p.parse_args()
 
     todo = STEPS[STEPS.index(args.start):]
+    if args.mode == "hybrid":
+        TITLES.update(record="錄製＋校正（咬牙／眨眼，約 2 分鐘）", calibrate="校正（用既有混合式錄製重算）")
     print(f"[lab_day] 操作人 {args.subject}；步驟：" + " -> ".join(TITLES[s] for s in todo))
     print("每步開始前：Enter = 執行、s = 跳過、q = 離開。")
     ctx = {}
@@ -279,7 +359,9 @@ def main():
     except KeyboardInterrupt:
         print("\n[lab_day] 中斷。")
         sys.exit(1)
-    print(f"\n[lab_day] 完成。開車：python -m final.ssvep_car --profile {args.subject}")
+    car = f"hybrid_car --profile {args.subject} --turns {args.turns}" if args.mode == "hybrid" \
+        else f"ssvep_car --profile {args.subject}"
+    print(f"\n[lab_day] 完成。開車：python -m final.{car}")
 
 
 if __name__ == "__main__":

@@ -57,6 +57,12 @@ class EEGSource:
         self.mock_freq: Optional[float] = None
         self.mock_eyes_closed = False
         self.mock_ssvep_uv = 2.5         # SSVEP amplitude vs ~10 uV background
+        # Mock artifacts for the hybrid (EMG/EOG) controls, scheduled by mock_clench / mock_blinks.
+        # They use their own RNG and add nothing while no event is active, so the SSVEP/alpha
+        # simulation above is unchanged.
+        self._art: List[dict] = []
+        self._art_lock = threading.Lock()
+        self._art_rng = np.random.default_rng()
 
     # ------------------------------------------------------------------ setup
     def _connect(self, stream_name: Optional[str], timeout_s: float):
@@ -171,10 +177,65 @@ class EEGSource:
                 if f and not self.mock_eyes_closed:
                     a = g * self.mock_ssvep_uv
                     x[i] += a * np.sin(2 * np.pi * f * t + 0.3 * i) + 0.5 * a * np.sin(4 * np.pi * f * t + 0.6 * i)
+            if self._art:
+                x += self._mock_artifacts(made, due, idx)
             x += offsets[:, None]
             x[railed] = 375000.0
             self._push(x.astype(np.float32), t0 + t)
             made += due
+
+    # ------------------------------------------------- mock artifacts (hybrid)
+    # Channel gains of the simulated artifacts (railed channels are overwritten anyway).
+    CLENCH_GAIN = {"Fp1": 1.0, "Fz": 0.8, "O1": 0.5, "O2": 0.5, "Pz": 0.5}
+    BLINK_GAIN = {"Fp1": 1.0, "Fz": 0.25, "O1": 0.02, "O2": 0.02, "Pz": 0.05}
+
+    def _schedule(self, ev: dict, lead_s: float) -> dict:
+        start = self.n_total + int(lead_s * self.fs)
+        ev = {**ev, "start": start, "end": start + int(ev["dur_s"] * self.fs)}
+        with self._art_lock:
+            self._art.append(ev)
+        return ev
+
+    def mock_clench(self, dur_s: float = 0.6, uv: float = 25.0, lead_s: float = 0.05) -> Tuple[int, int]:
+        """Jaw clench: broadband EMG burst (std `uv` on Fp1). Returns (start, end) sample index."""
+        ev = self._schedule({"kind": "emg", "dur_s": dur_s, "uv": uv}, lead_s)
+        return ev["start"], ev["end"]
+
+    def mock_blinks(self, n: int = 1, gap_s: Tuple[float, float] = (0.3, 0.45),
+                    uv: Tuple[float, float] = (120.0, 190.0), lead_s: float = 0.05) -> Tuple[int, int]:
+        """n blinks (positive Fp1 peaks, ~140 ms wide) with random gaps between peaks.
+        Returns (first blink start, last blink end) sample index."""
+        rng, t, first, last = self._art_rng, lead_s, None, None
+        for k in range(n):
+            if k:
+                t += rng.uniform(*gap_s)
+            ev = self._schedule({"kind": "blink", "dur_s": 0.5, "uv": rng.uniform(*uv)}, t)
+            first = ev["start"] if first is None else first
+            last = ev["start"] + int(0.4 * self.fs)                  # peak + 150 ms: blink is over
+        return first, last
+
+    def _mock_artifacts(self, made: int, due: int, idx: dict) -> np.ndarray:
+        out = np.zeros((self.n_ch, due))
+        n = np.arange(made, made + due)
+        with self._art_lock:
+            events = [e for e in self._art if e["end"] > made]
+            self._art = events
+        for e in events:
+            m = (n >= e["start"]) & (n < e["end"])
+            if not m.any():
+                continue
+            tt = (n[m] - e["start"]) / self.fs                       # time since event start
+            if e["kind"] == "blink":                                # Gaussian, sigma 60 ms, peak at 0.25 s
+                shape = e["uv"] * np.exp(-0.5 * ((tt - 0.25) / 0.06) ** 2)
+                for name, g in self.BLINK_GAIN.items():
+                    if name in idx:
+                        out[idx[name], m] += g * shape
+            else:                                                   # white EMG with 50 ms ramps,
+                env = np.clip(np.minimum(tt, e["dur_s"] - tt) / 0.05, 0.0, 1.0)   # independent per channel
+                for name, g in self.CLENCH_GAIN.items():
+                    if name in idx:
+                        out[idx[name], m] += g * e["uv"] * env * self._art_rng.normal(0, 1, size=tt.size)
+        return out
 
     # ----------------------------------------------------------------- access
     def channel_index(self, names: Sequence[str]) -> List[int]:
