@@ -77,6 +77,7 @@ def main():
     screen = st.open_window(args.windowed, "Hybrid BCI Car")
     w, h = screen.get_size()
     big, small = st.Text(max(18, h // 30)), st.Text(max(14, h // 48))
+    warn = st.Text(max(18, h // 30), mono=False, zh=True)
     rects, _ = st.car_layout(w, h)
     targets = {lb: rects[lb] for lb in ("left", "right")} if args.turns == "ssvep" else {}
     sim_area = pygame.Rect(0, 0, int(w * 0.34), int(h * 0.36))
@@ -106,8 +107,11 @@ def main():
                         sim.reset()
                     elif args.mock_eeg and k == pygame.K_j:
                         src.mock_clench()
+                        ctrl.mock_event = "clench"
                     elif args.mock_eeg and k in (pygame.K_b, pygame.K_n, pygame.K_m):
-                        src.mock_blinks({pygame.K_b: 1, pygame.K_n: 2, pygame.K_m: 3}[k])
+                        n = {pygame.K_b: 1, pygame.K_n: 2, pygame.K_m: 3}[k]
+                        src.mock_blinks(n)
+                        ctrl.mock_event = f"blink{n}"
                     elif args.mock_eeg and targets and k in (pygame.K_a, pygame.K_d, pygame.K_s):
                         src.mock_freq = {pygame.K_a: prof["freqs"]["left"], pygame.K_d: prof["freqs"]["right"],
                                          pygame.K_s: None}[k]
@@ -173,11 +177,15 @@ def main():
             y += small.font.get_linesize() + 8
             if time.time() - ctrl.last_event_t < 1.5:
                 big.draw(screen, ctrl.last_event.upper(), (px, y), st.GREEN)
+                y += big.font.get_linesize() + 4
+            if time.time() - ctrl.extra_t < 2.5:
+                warn.draw(screen, "眨太多下，請停 1 秒再重來  (TOO MANY BLINKS)", (px, y), st.RED)
             if args.mock_eeg:
                 keys = "J clench, B/N/M blink x1/x2/x3" + (", A/D/S gaze" if targets else "")
                 small.draw(screen, f"[MOCK EEG] {keys}", (10, 10), st.YELLOW)
             if sim:
                 st.draw_sim(screen, sim_area, sim, driver.current, small)
+            st.focus_hint(screen)
             pygame.display.flip()
     finally:
         driver.stop()

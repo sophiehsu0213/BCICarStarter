@@ -10,6 +10,8 @@ blinks (and with --talk, 30 s of small talking/swallowing EMG bursts).
 Pass criteria (exit code 0 only if all hold, every round):
   clench 5 -> forward 5, nothing else | blink2 5 -> left >= 4, wrong <= 1
   blink3 5 -> right >= 4, wrong <= 1   | natural blinks 30 s (and talk 30 s) -> 0 steps
+  blink3 x3 back to back (0.3 s pause) -> exactly 3 right; blink2 x3 with peaks combo_gap_s + 0.15 s
+  apart -> exactly 3 left (closer doubles merge: only the largest combo is sent without waiting)
 Mode B (--turns ssvep): clench 5 -> forward 5; gaze left / right 10 s -> >= 3 correct,
 <= 1 wrong after the first window; centre 30 s -> <= 1 step.
 Latency = from the end of the clench / last blink to the command (mean, max).
@@ -28,7 +30,7 @@ from core import CarController  # noqa: E402
 from final.car_driver import StepDriver  # noqa: E402
 from final.config import LOG_DIR, load_profile  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
-from final.hybrid import HybridController  # noqa: E402
+from final.hybrid import HybridController, max_combo  # noqa: E402
 
 
 def main():
@@ -93,6 +95,22 @@ def main():
         seg = executed_between(s0, src.n_total)
         return n, len(seg), dict(collections.Counter(h["label"] for h in seg))
 
+    def burst_block(k, groups, pause_s):
+        """`groups` k-blink combos back to back: each group starts pause_s after the previous
+        group's last blink is over (peak + 150 ms), i.e. ~pause_s + 0.4 s peak to peak."""
+        wait_idle()
+        time.sleep(1.0)
+        s0 = src.n_total
+        lead = 0.05
+        for _ in range(groups):
+            _, e = src.mock_blinks(k, lead_s=lead)
+            lead = (e - src.n_total) / fs + pause_s
+        time.sleep(max(0.0, (e - src.n_total) / fs) + 3.0)
+        seg = executed_between(s0, src.n_total)
+        cnt = collections.Counter(h["label"] for h in seg)
+        label = hp["actions"].get(f"blink{k}", "")
+        return cnt[label], len(seg) - cnt[label], dict(cnt)
+
     def gaze_block(label, seconds):
         src.mock_freq = prof["freqs"].get(label)
         s0 = src.n_total
@@ -120,6 +138,16 @@ def main():
                     hits, wrong, cnt = event_block(f"blink{k}", label, lambda k=k: src.mock_blinks(k), gap=(3.0, 3.8))
                     ok = hits >= 4 and wrong <= 1
                     print(f"  blink{k}  x5 -> {label}: {hits} correct, {wrong} wrong {cnt}  {'PASS' if ok else 'FAIL'}")
+                    passed &= ok
+                for k in (3, 2):
+                    label = hp["actions"].get(f"blink{k}", "")
+                    # the largest combo is sent at its last blink, so any pause works; smaller combos can only
+                    # be told apart by time: peaks must be > combo_gap_s apart (pause = gap - 0.4 s + 0.15 s margin)
+                    pause = 0.3 if k == max_combo(hp) else max(0.3, hp["combo_gap_s"] - 0.25)
+                    good, wrong, cnt = burst_block(k, 3, pause)
+                    ok = good == 3 and wrong == 0
+                    print(f"  blink{k}  x3 back to back ({pause:.2f} s pause) -> {label}: {good} correct, {wrong} wrong "
+                          f"{cnt}  {'PASS' if ok else 'FAIL'}")
                     passed &= ok
                 n, bad, cnt = quiet_block(30.0, lambda: src.mock_blinks(1), (3.0, 4.5))
                 ok = bad == 0

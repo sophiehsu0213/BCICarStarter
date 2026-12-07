@@ -55,6 +55,8 @@ DEFAULT_PROFILE = {
         "blink_channel": "Fp1",
         "blink_uv": 80.0,              # blink peak height on the low-passed blink channel
         "combo_gap_s": 0.7,            # blinks closer than this belong to the same combo
+        "combo_lock_s": 0.25,          # a 3-blink combo is sent at once; blinks this soon after it are dropped
+        "queue_s": 1.5,                # a command blocked by the previous step waits this long, then is dropped
         "blink_guard_s": 0.3,          # blinks this close to EMG activity are ignored (a clench smears into Fp1),
         "blink_guard_level": 1.0,      # ... where EMG activity = level >= this fraction of clench_uv
                                        # (lower values fall into the resting EMG range and veto real blinks)

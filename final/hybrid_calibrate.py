@@ -81,6 +81,7 @@ def record(args) -> Path:
                 big.draw(screen, "Press SPACE to start", (w // 2, h // 2), st.WHITE, "center")
                 small.draw(screen, f"~{total / 60:.1f} min: relax, clench x{args.reps}, double / triple blinks "
                                    f"x{args.reps}, natural blinking", (w // 2, h // 2 + 50), st.GREY, "midtop")
+                st.focus_hint(screen)
                 pygame.display.flip()
                 continue
             if phase_i < 0 or t - phase_start >= plan[phase_i][2]:
@@ -111,6 +112,7 @@ def record(args) -> Path:
                    "do": PROMPT.get(lb, lb)}[kind]
             big.draw(screen, msg, (w // 2, h // 2), st.YELLOW if kind == "do" else st.WHITE, "center")
             small.draw(screen, f"{phase_i + 1}/{len(plan)}  {kind} {lb}  {remaining:4.1f}s", (10, h - 26), st.GREY)
+            st.focus_hint(screen)
             pygame.display.flip()
     finally:
         pygame.quit()

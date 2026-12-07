@@ -385,6 +385,7 @@ def main():
                 big.draw(screen, msg, (w // 2, y_prompt), st.WHITE, "center")
                 small.draw(screen, f"{len(plan)} phases, ~{total / 60:.1f} min. Follow the prompts; stay still.",
                            (w // 2, y_count), st.GREY, "midtop")
+                st.focus_hint(screen)
                 pygame.display.flip()
                 continue
 
@@ -446,6 +447,7 @@ def main():
             else:
                 info = "score-baseline " + " ".join(f"{lb} {s:+.3f}" for lb, s in zip(ctrl.labels, ctrl.scores))
             small.draw(screen, info + ("   [MOCK EEG]" if mock else ""), (10, h - 26), st.GREY)
+            st.focus_hint(screen)
             pygame.display.flip()
     finally:
         ctrl.armed = False

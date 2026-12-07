@@ -54,12 +54,13 @@ class Controller(threading.Thread):
         self.valid = np.ones(len(self.ch_idx), dtype=bool)
         self.last_decision = ""
         self.last_decision_t = 0.0
+        self.mock_event = ""                           # set by the UI when a mock key is pressed (logged once)
         self.log_f = open(log_path, "w", newline="", encoding="utf-8")
         self.log = csv.writer(self.log_f)
         # score_* = raw classifier scores; adj_* = score - idle baseline (input of the decision rule)
         self.log.writerow(["time", "sample"] + [f"score_{lb}" for lb in self.labels] +
                           ["valid_ch", "candidate", "votes", "decision", "armed", "executed"] +
-                          [f"adj_{lb}" for lb in self.labels])
+                          [f"adj_{lb}" for lb in self.labels] + ["mock_gaze", "mock_event"])
 
     def run(self):
         period = self.prof["update_s"]
@@ -91,7 +92,18 @@ class Controller(threading.Thread):
                           [int(valid.sum()), self.decider.candidate or "", self.decider.count,
                            decision or "", int(self.armed), int(executed)] +
                           [f"{s:.4f}" for s in (self.decider.adjust(scores) if scores is not None
-                                                else [np.nan] * len(self.labels))])
+                                                else [np.nan] * len(self.labels))] +
+                          [self.mock_gaze(), self.mock_event])
+        self.mock_event = ""
+
+    def mock_gaze(self) -> str:
+        """What the mock EEG simulates right now ('' with a real headset)."""
+        if not getattr(self.src, "mock", False):
+            return ""
+        if getattr(self.src, "mock_eyes_closed", False):
+            return "eyes_closed"
+        f = getattr(self.src, "mock_freq", None)
+        return next((lb for lb, v in zip(self.labels, self.freqs) if f is not None and v == f), "centre")
 
     def close(self):
         self.running = False
@@ -168,8 +180,10 @@ def main():
                         mock_gaze = {pygame.K_a: "left", pygame.K_w: "forward",
                                      pygame.K_d: "right", pygame.K_s: None}[ev.key]
                         src.mock_freq = freq_of.get(mock_gaze) if mock_gaze else None
+                        ctrl.mock_event = f"key_{pygame.key.name(ev.key)}"
                     elif args.mock_eeg and ev.key == pygame.K_c:
                         src.mock_eyes_closed = not src.mock_eyes_closed
+                        ctrl.mock_event = "key_c"
                     elif sim and ev.key == pygame.K_r:
                         sim.reset()
 
@@ -229,6 +243,7 @@ def main():
                 small.draw(screen, f"[MOCK EEG] gaze: {gaze}   (A/W/D/S, C)", (10, h - 26), st.YELLOW)
             if sim:
                 st.draw_sim(screen, sim_area, sim, driver.current, small)
+            st.focus_hint(screen)
             pygame.display.flip()
     finally:
         driver.stop()

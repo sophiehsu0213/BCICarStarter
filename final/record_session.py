@@ -103,6 +103,7 @@ def main():
                 big.draw(screen, "Press SPACE to start recording", (w // 2, cy), st.WHITE, "center")
                 small.draw(screen, f"{len(plan)} phases, ~{total / 60:.1f} min. Stay still, jaw relaxed.",
                            (w // 2, cy + 50), st.GREY, "midtop")
+                st.focus_hint(screen)
                 pygame.display.flip()
                 continue
 
@@ -143,6 +144,7 @@ def main():
                 pygame.draw.line(screen, st.GREY, (cx, cy - 14), (cx, cy + 14), 3)
             small.draw(screen, f"{phase_i + 1}/{len(plan)}  {kind} {lb}  {remaining:4.1f}s",
                        (10, h - 26), st.GREY)
+            st.focus_hint(screen)
             pygame.display.flip()
     finally:
         pygame.quit()

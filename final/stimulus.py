@@ -36,7 +36,46 @@ def open_window(windowed: bool, title: str) -> pygame.Surface:
         print("[WARN] vsync not available; flicker timing will be less precise.")
         screen = pygame.display.set_mode(size, flags)
     pygame.mouse.set_visible(windowed)
+    keys_direct()
+    try:                                    # bring the window to the front (started from VS Code it may open behind)
+        pygame.Window.from_display_module().focus()
+    except Exception:
+        pass
     return screen
+
+
+def keys_direct():
+    """Stop SDL text input so a Chinese IME cannot swallow SPACE / letter keys. Never raises."""
+    try:
+        pygame.key.stop_text_input()
+    except Exception:
+        pass
+
+
+_had_focus = True
+_hint_text = None
+
+
+def focus_hint(screen):
+    """Call once per frame: while the window has no keyboard focus, show a banner
+    'click this window'. Re-disables IME text input whenever focus comes back."""
+    global _had_focus, _hint_text
+    try:
+        focused = pygame.key.get_focused()
+    except Exception:
+        return
+    if focused and not _had_focus:
+        keys_direct()
+    _had_focus = focused
+    if focused:
+        return
+    if _hint_text is None:
+        _hint_text = Text(max(18, screen.get_height() // 30), mono=False, zh=True)
+    r = _hint_text.draw(screen, "點一下此視窗（切英文輸入）  CLICK THIS WINDOW", (screen.get_width() // 2, 8),
+                        BLACK, "midtop")
+    pygame.draw.rect(screen, YELLOW, r.inflate(24, 10))
+    _hint_text.draw(screen, "點一下此視窗（切英文輸入）  CLICK THIS WINDOW", (screen.get_width() // 2, 8),
+                    BLACK, "midtop")
 
 
 _beep_sound = None
@@ -87,8 +126,9 @@ def draw_target(screen, rect: pygame.Rect, freq: float, t: float, flicker: bool 
 class Text:
     """Caches rendered strings: re-rendering every frame causes dropped frames."""
 
-    def __init__(self, size: int, mono: bool = True):
-        name = "consolas,couriernew" if mono else "segoeui,arial"
+    def __init__(self, size: int, mono: bool = True, zh: bool = False):
+        name = "microsoftjhenghei,microsoftyahei,simhei,notosanscjktc" if zh else \
+               ("consolas,couriernew" if mono else "segoeui,arial")
         self.font = pygame.font.SysFont(name, size)
         self.cache: Dict[Tuple[str, tuple], pygame.Surface] = {}
 
