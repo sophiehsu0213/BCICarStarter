@@ -81,3 +81,5 @@ py -m final.hybrid_car --profile <名字> --port COM?                # 直接開
 3. 上場：`py -m final.ssvep_car --profile <名字> --port COM?` → 起點按 SPACE。
 4. 有狀況先按 **SPACE（停）**，必要時 ESC。
 5. 結束後備份 `final\recordings\`、`final\logs\`、`final\profiles\`。
+
+**離開實驗室前執行 `final\backup_to_home.bat`**（複製到 home 的 `BCI_final\lab_data\<日期>\<時間>\`，出現綠色 `[OK]` 才算完成；連不到 home 就先複製到隨身碟）。

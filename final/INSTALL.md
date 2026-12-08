@@ -13,6 +13,9 @@ C:\BCI\BCICarStarter\
 
 解壓後應看到 `core\`、`final\`、`starter_car.py`、`manual_test.py` 等。
 
+（能 SSH 到 home 時改用 git，之後更新只要 `git pull`：
+`git clone -b final-ssvep "home:C:/Users/shine/Desktop/專案們/BCI_final/BCICarStarter" C:\BCI\BCICarStarter`）
+
 ## 2. 一鍵安裝（約 5–10 分鐘，需要網路）
 
 用檔案總管打開 `C:\BCI\BCICarStarter\final\`，**點兩下 `setup.bat`**。
