@@ -6,7 +6,9 @@ Hybrid backup controls: jaw clench (EMG) and blink combos (EOG on Fp1).
             channels agree, so one noisy electrode cannot step the car - stays
             above clench_uv for clench_min_s
             -> one event, then the level must drop for clench_release_s before
-            the next clench counts.
+            the next clench counts. With pause_hold_s set (default 1.5 s), a clench
+            held that long is the pause gesture ("clench_hold": toggles armed, no
+            step) and an ordinary clench fires on release instead.
   blinks  : starter_car.BlinkDetector (reused unchanged) finds blink peaks on Fp1;
             blinks closer than combo_gap_s form a combo; the combo is closed once
             no further blink can still arrive - or at once when it reaches the
@@ -51,9 +53,11 @@ class ClenchDetector:
         self.thr = hp["clench_uv"]
         self.n_min = int(hp["clench_min_s"] * fs)
         self.n_release = int(hp["clench_release_s"] * fs)
+        self.n_hold = int(float(hp.get("pause_hold_s") or 0.0) * fs)    # 0 = no pause gesture
         self.active_since: Optional[int] = None
         self.below_since: Optional[int] = None
         self.fired = False
+        self.last_end = 0
 
     def envelope(self, x: np.ndarray) -> float:
         """x: (C, >= n_win) usable channels in uV -> 2nd-largest in-band RMS (uV)."""
@@ -62,21 +66,42 @@ class ClenchDetector:
         rms = np.sort(np.sqrt(np.mean(y ** 2, axis=1)))
         return float(rms[-2] if rms.size >= 2 else rms[-1])
 
-    def update(self, env: float, end: int) -> bool:
-        """Feed one envelope value (newest sample index `end`); True once per clench."""
+    def update(self, env: float, end: int) -> Optional[str]:
+        """
+        Feed one envelope value (newest sample index `end`). Returns "clench" once per clench,
+        "clench_hold" once per hold of >= pause_hold_s (the pause gesture), else None.
+        Without a pause gesture a clench fires as soon as it lasted clench_min_s. With one, a
+        clench can only be told from a hold when it ends, so it fires on release (level below
+        the threshold for clench_release_s); a hold never also fires "clench".
+        """
+        self.last_end = end
         if env >= self.thr:
             self.below_since = None
             if self.active_since is None:
                 self.active_since = end
-            if not self.fired and end - self.active_since >= self.n_min:
+            dur = end - self.active_since
+            if self.n_hold:
+                if not self.fired and dur >= self.n_hold:
+                    self.fired = True
+                    return "clench_hold"
+            elif not self.fired and dur >= self.n_min:
                 self.fired = True
-                return True
+                return "clench"
         elif self.active_since is not None:
             if self.below_since is None:
                 self.below_since = end
             if end - self.below_since >= self.n_release:
+                long_enough = self.below_since - self.active_since >= self.n_min
+                fire = bool(self.n_hold) and not self.fired and long_enough
                 self.active_since, self.below_since, self.fired = None, None, False
-        return False
+                if fire:
+                    return "clench"
+        return None
+
+    def hold_s(self, fs: int) -> float:
+        """Seconds the current clench has lasted (0 when none)."""
+        return 0.0 if self.active_since is None or self.below_since is not None \
+            else (self.last_end - self.active_since) / fs
 
 
 def max_combo(hp: dict) -> int:
@@ -172,8 +197,9 @@ class HybridDetector:
         events = []
         if self.valid.any():
             self.env = self.clench.envelope(raw[self.valid])
-            if self.clench.update(self.env, end):
-                events.append(("clench", end))
+            ev = self.clench.update(self.env, end)
+            if ev:
+                events.append((ev, end))
         self.emg_hist.append((end, self.env))
         while self.emg_hist and self.emg_hist[0][0] < end - 3 * self.fs:
             self.emg_hist.popleft()
@@ -226,13 +252,37 @@ class HybridController(threading.Thread):
         self.pending = collections.deque(maxlen=2)  # (event, label, sample, t) blocked by the previous step
         self.extra_t = 0.0                        # time of the last "blink_extra" (too many blinks) warning
         self.mock_event = ""                      # set by the UI when a mock key is pressed (logged once)
+        self.car_event = ""                       # car link lost / reconnected (logged once)
+        self.can_arm: Callable[[], bool] = lambda: True   # e.g. "the car link is up"
         self.lock = threading.Lock()
         self.log_f = open(log_path, "w", newline="", encoding="utf-8")
         self.log = csv.writer(self.log_f)
         self.log.writerow(["time", "sample", "clench_env", "clench_thr", "valid_ch", "blink_peak",
                            "combo_blinks", "event", "action", "armed", "executed"] +
                           ([f"adj_{lb}" for lb in self.ssvep_labels] if self.ssvep else []) +
-                          ["mock_gaze", "mock_event"])
+                          ["mock_gaze", "mock_event", "car_event"])
+
+    def set_armed(self, on: bool, why: str = "") -> bool:
+        """Arm / disarm (SPACE, the clench-hold pause gesture, a lost car link). Disarming stops the
+        car at once and drops queued commands; arming is refused while can_arm() is False."""
+        if on and not self.can_arm():
+            self.last_event, self.last_event_t = "CAR OFFLINE - CANNOT ARM", time.time()
+            return False
+        self.armed = on
+        if not on:
+            self.pending.clear()
+            self.driver.stop()
+        if why:
+            self.last_event, self.last_event_t = why, time.time()
+        return True
+
+    def link_lost(self, reason: str):
+        """CarLink.on_lost callback: disarm, drop queued commands, log the time."""
+        self.set_armed(False)
+        self.car_event = f"lost: {reason}"
+
+    def link_back(self, port: str):
+        self.car_event = f"reconnected {port}"
 
     def run(self):
         period = self.hp["update_s"]
@@ -251,6 +301,13 @@ class HybridController(threading.Thread):
         return self.driver.busy or time.time() - self.driver.last_done < self.prof["refractory_s"]
 
     def act(self, event: str, sample: int) -> Tuple[str, bool]:
+        if event == "clench_hold":              # pause gesture: toggle armed, never a step
+            label = "resume" if not self.armed else "pause"
+            ok = self.set_armed(not self.armed, "CLENCH HOLD -> " + ("PAUSED" if label == "pause" else "ARMED"))
+            with self.lock:
+                self.history.append({"t": time.time(), "sample": sample, "end": self.src.n_total - 1,
+                                     "event": event, "label": label if ok else "", "executed": False})
+            return (label if ok else ""), False
         label = self.actions.get(event, "")
         executed = queued = False
         if label and self.armed:
@@ -320,8 +377,8 @@ class HybridController(threading.Thread):
                     self.last_event, self.last_event_t = f"ssvep -> {dec.upper()}", time.time()
                     rows.append(("ssvep", dec, ex))
         extra = [f"{v:.4f}" for v in self.ssvep_scores] if self.ssvep is not None else []
-        extra += [self.mock_gaze(), self.mock_event]
-        self.mock_event = ""
+        extra += [self.mock_gaze(), self.mock_event, self.car_event]
+        self.mock_event = self.car_event = ""
         for ev, label, ex in rows or [("", "", False)]:
             self.log.writerow([f"{time.time():.3f}", end, f"{self.det.env:.2f}", self.hp["clench_uv"],
                                int(self.det.valid.sum()), f"{self.det.combo.det.last_peak_uv:.1f}",

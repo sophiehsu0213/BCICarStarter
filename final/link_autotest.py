@@ -1,0 +1,168 @@
+"""
+Headless test of the car-link watchdog (final/car_link.py) with the mock car: no EEG,
+no window, a few seconds of CPU.
+
+  python -m final.link_autotest
+  python -m final.link_autotest --screenshot      # also save the banners as PNG in final/logs/
+
+Checks (exit code 0 only if all pass):
+  1 idle heartbeat     : STOP '0' is resent while idle
+  2 no heartbeat in step: between a step's command and its STOP nothing else is sent
+  3 silent link        : no echo -> LOST within timeout + 1 s; controller DISARMED, queue cleared,
+                          status 'lost' (red banner); arming is refused while lost
+  4 reconnect          : link back by itself, three STOPs sent, status 'info', still DISARMED
+  5 write error in step: the step's STOP fails -> LOST at once, DISARMED
+  6 close()            : True on a healthy link, False on a silent one (STOP not confirmed)
+"""
+
+import argparse
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from final.car_driver import StepDriver  # noqa: E402
+from final.car_link import CarLink  # noqa: E402
+from final.config import CYGNUS_CHANNELS, LOG_DIR, load_profile  # noqa: E402
+from final.hybrid import HybridController  # noqa: E402
+
+
+class FakeSource:
+    """Just enough of EEGSource for HybridController.__init__ (the controller thread is not started)."""
+    fs = 1000
+    ch_names = list(CYGNUS_CHANNELS)
+    n_total = 0
+
+    def channel_index(self, names):
+        return [self.ch_names.index(n) for n in names if n in self.ch_names]
+
+
+def wait_for(cond, timeout_s: float) -> float:
+    """Seconds until cond() is true, or -1 after timeout_s."""
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        if cond():
+            return time.time() - t0
+        time.sleep(0.02)
+    return -1.0
+
+
+def main():
+    p = argparse.ArgumentParser(description="Car-link watchdog test (mock car)")
+    p.add_argument("--profile", default="mockhybrid")
+    p.add_argument("--screenshot", action="store_true", help="Render the banners into final/logs/link_banner_*.png")
+    args = p.parse_args()
+
+    prof = load_profile(args.profile)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    car = CarLink(mock=True, heartbeat_s=0.3, timeout_s=1.0, reconnect_s=0.5)
+    drv = StepDriver(car, prof["step_s"], prof["settle_s"])
+    ctrl = HybridController(FakeSource(), prof, drv, LOG_DIR / f"link_autotest_{time.strftime('%Y%m%d_%H%M%S')}.csv")
+    ctrl.can_arm = lambda: car.usable
+    car.on_lost.append(ctrl.link_lost)
+    car.on_reconnect.append(ctrl.link_back)
+    results = []
+    shots = {}
+
+    def check(name, ok, detail=""):
+        results.append(ok)
+        print(f"  {name:<22} {'PASS' if ok else 'FAIL'}  {detail}")
+
+    def shot(tag):
+        if args.screenshot:
+            shots[tag] = car.status()
+
+    try:
+        # 1 idle heartbeat
+        n0 = len(car.tx_log)
+        time.sleep(1.0)
+        beats = [c for _, c in car.tx_log[n0:]]
+        check("1 idle heartbeat", len(beats) >= 2 and set(beats) == {"0"}, f"{len(beats)} x '0' in 1 s")
+
+        # 2 no heartbeat during a step
+        ctrl.set_armed(True)
+        n0 = len(car.tx_log)
+        drv.execute("forward")
+        time.sleep(prof["step_s"]["forward"] + 0.1)
+        seq = car.tx_log[n0:]
+        cmds = [c for _, c in seq]
+        if cmds[:2] == ["1", "0"]:
+            gap = seq[1][0] - seq[0][0]
+            check("2 no beat in step", gap >= prof["step_s"]["forward"] - 0.02,
+                  f"'1' then '0' after {gap:.2f} s (step {prof['step_s']['forward']:g} s)")
+        else:
+            check("2 no beat in step", False, f"sent {cmds}")
+        while drv.busy:
+            time.sleep(0.02)
+
+        # 3 silent link
+        ctrl.pending.append(("clench", "forward", 0, time.time()))      # a queued command must be dropped
+        shot("ok")
+        t_fail = time.time()
+        car.mock_fail("silent", down_s=2.0)
+        dt = wait_for(lambda: not car.connected, 3.0)
+        lvl, _ = car.status()
+        check("3 silent -> lost", 0 <= dt <= car.timeout_s + 1.0, f"lost after {dt:.2f} s ({car.lost_reason})")
+        check("3 disarmed + queue", not ctrl.armed and not ctrl.pending and ctrl.car_event.startswith("lost"),
+              f"armed={ctrl.armed} pending={len(ctrl.pending)} car_event={ctrl.car_event!r}")
+        check("3 red banner", lvl == "lost", f"status={lvl}")
+        shot("lost")
+        check("3 arm refused", ctrl.set_armed(True) is False and not ctrl.armed)
+
+        # 4 reconnect
+        n0 = len(car.tx_log)
+        dt = wait_for(lambda: (car.reconnected_t or 0) > t_fail, 5.0)    # set after the 3 STOPs + callbacks
+        lvl, _ = car.status()
+        first = [c for _, c in car.tx_log[n0:n0 + 3]]
+        check("4 reconnect", dt >= 0, f"back {time.time() - t_fail:.1f} s after the failure (mock down 2 s)")
+        check("4 three STOPs", first == ["0", "0", "0"], f"first sent {first}")
+        check("4 green banner", lvl == "info", f"status={lvl}")
+        shot("info")
+        check("4 still disarmed", not ctrl.armed and ctrl.car_event.startswith("reconnected"),
+              f"armed={ctrl.armed} car_event={ctrl.car_event!r}")
+
+        # 5 write error during a step
+        check("5 arm again", ctrl.set_armed(True))
+        drv.execute("left")
+        time.sleep(0.05)
+        car.mock_fail("write", down_s=1.0)
+        t_fail = time.time()
+        dt = wait_for(lambda: not car.connected, prof["step_s"]["left"] + 1.0)
+        check("5 write err -> lost", dt >= 0 and not ctrl.armed,
+              f"lost {time.time() - t_fail:.2f} s after the fault ({car.lost_reason}), armed={ctrl.armed}")
+        wait_for(lambda: car.connected, 4.0)
+        while drv.busy:
+            time.sleep(0.02)
+
+        # 6 close()
+        check("6 close healthy", car.close() is True)
+        bad = CarLink(mock=True, verbose=False)
+        bad.mock_fail("silent")
+        check("6 close silent", bad.close() is False)
+    finally:
+        ctrl.close()
+        car._running = False
+
+    if args.screenshot and shots:
+        os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        import pygame
+        from final import stimulus as st
+        pygame.init()
+        screen = pygame.display.set_mode((1280, 720))
+        for tag, status in shots.items():
+            screen.fill(st.BLACK)
+            st.link_banner(screen, type("S", (), {"status": staticmethod(lambda s=status: s)})())
+            out = LOG_DIR / f"link_banner_{tag}.png"
+            pygame.image.save(screen, str(out))
+            print(f"  banner '{tag}' -> {out}")
+        pygame.quit()
+
+    ok = all(results)
+    print(f"\nRESULT: {'PASS' if ok else 'FAIL'}  ({sum(results)}/{len(results)} checks)")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

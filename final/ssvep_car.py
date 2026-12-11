@@ -14,7 +14,9 @@ Keys:
   ESC    stop the car and quit
   Mock EEG only (simulated gaze):  A / W / D = look at left / forward / right,
                                    S = look at the centre, C = toggle eyes closed
-  Mock car only:  R = reset the simulated car
+  Mock car only:  R = reset the simulated car, K / L = simulate a lost car link
+The car link (final/car_link.py) is watched: if it drops, the program disarms, shows a
+red banner, reconnects on its own and stays DISARMED until SPACE.
 """
 
 import argparse
@@ -29,9 +31,9 @@ import pygame
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # allow `python final/ssvep_car.py`
 
-from core import CarController  # noqa: E402
 from final.car_driver import SimCar, StepDriver  # noqa: E402
-from final.config import LOG_DIR, load_profile, ordered_freqs  # noqa: E402
+from final.car_link import CarLink  # noqa: E402
+from final.config import CAR_NAME, LOG_DIR, load_profile, ordered_freqs  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
 from final.ssvep import Decider, SSVEPClassifier, baseline_vector  # noqa: E402
 from final import stimulus as st  # noqa: E402
@@ -55,12 +57,33 @@ class Controller(threading.Thread):
         self.last_decision = ""
         self.last_decision_t = 0.0
         self.mock_event = ""                           # set by the UI when a mock key is pressed (logged once)
+        self.car_event = ""                            # car link lost / reconnected (logged once)
+        self.can_arm = lambda: True                    # e.g. "the car link is up"
         self.log_f = open(log_path, "w", newline="", encoding="utf-8")
         self.log = csv.writer(self.log_f)
         # score_* = raw classifier scores; adj_* = score - idle baseline (input of the decision rule)
         self.log.writerow(["time", "sample"] + [f"score_{lb}" for lb in self.labels] +
                           ["valid_ch", "candidate", "votes", "decision", "armed", "executed"] +
-                          [f"adj_{lb}" for lb in self.labels] + ["mock_gaze", "mock_event"])
+                          [f"adj_{lb}" for lb in self.labels] + ["mock_gaze", "mock_event", "car_event"])
+
+    def set_armed(self, on: bool) -> bool:
+        """Arm / disarm; disarming stops the car at once; arming is refused while can_arm() is False."""
+        if on and not self.can_arm():
+            self.last_decision, self.last_decision_t = "car offline", time.time()
+            return False
+        self.armed = on
+        if not on:
+            self.decider.reset()
+            self.driver.stop()
+        return True
+
+    def link_lost(self, reason: str):
+        """CarLink.on_lost callback: disarm and log the time."""
+        self.set_armed(False)
+        self.car_event = f"lost: {reason}"
+
+    def link_back(self, port: str):
+        self.car_event = f"reconnected {port}"
 
     def run(self):
         period = self.prof["update_s"]
@@ -93,8 +116,8 @@ class Controller(threading.Thread):
                            decision or "", int(self.armed), int(executed)] +
                           [f"{s:.4f}" for s in (self.decider.adjust(scores) if scores is not None
                                                 else [np.nan] * len(self.labels))] +
-                          [self.mock_gaze(), self.mock_event])
-        self.mock_event = ""
+                          [self.mock_gaze(), self.mock_event, self.car_event])
+        self.mock_event = self.car_event = ""
 
     def mock_gaze(self) -> str:
         """What the mock EEG simulates right now ('' with a real headset)."""
@@ -115,7 +138,8 @@ class Controller(threading.Thread):
 def main():
     p = argparse.ArgumentParser(description="SSVEP BCI car")
     p.add_argument("--profile", default="default", help="Operator profile name (final/profiles/<name>.json)")
-    p.add_argument("--port", default=None, help="Car serial port, e.g. COM13 (default: auto-detect)")
+    p.add_argument("--port", default=None, help="Car serial port, e.g. COM7 (default: find --car-name, then scan)")
+    p.add_argument("--car-name", default=CAR_NAME, help=f"Bluetooth name of the car (default {CAR_NAME})")
     p.add_argument("--stream", default=None, help="LSL stream name keyword, e.g. Cygnus")
     p.add_argument("--mock-eeg", action="store_true", help="Synthetic EEG (gaze simulated with A/W/D/S keys)")
     p.add_argument("--mock-car", action="store_true", help="No car: drive the on-screen simulated car")
@@ -130,7 +154,7 @@ def main():
     print("[INFO] Targets: " + ", ".join(f"{lb}={f:g}Hz" for lb, f in freq_of.items()))
 
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
-    car = CarController(port=args.port, mock=args.mock_car)
+    car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name)
     car.stop()
     driver = StepDriver(car, prof["step_s"], prof["settle_s"])
     sim = SimCar() if (args.mock_car or args.sim) else None
@@ -138,6 +162,9 @@ def main():
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"run_{prof['name']}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
     ctrl = Controller(src, prof, driver, log_path)
+    ctrl.can_arm = lambda: car.usable
+    car.on_lost.append(ctrl.link_lost)
+    car.on_reconnect.append(ctrl.link_back)
     ctrl.start()
 
     screen = st.open_window(args.windowed, "SSVEP BCI Car")
@@ -173,9 +200,9 @@ def main():
                     if ev.key == pygame.K_ESCAPE:
                         running = False
                     elif ev.key == pygame.K_SPACE:
-                        ctrl.armed = not ctrl.armed
-                        if not ctrl.armed:
-                            driver.stop()
+                        ctrl.set_armed(not ctrl.armed)
+                    elif args.mock_car and ev.key in (pygame.K_k, pygame.K_l):    # simulate a lost link
+                        car.mock_fail("write" if ev.key == pygame.K_k else "silent")
                     elif args.mock_eeg and ev.key in (pygame.K_a, pygame.K_w, pygame.K_d, pygame.K_s):
                         mock_gaze = {pygame.K_a: "left", pygame.K_w: "forward",
                                      pygame.K_d: "right", pygame.K_s: None}[ev.key]
@@ -243,15 +270,28 @@ def main():
                 small.draw(screen, f"[MOCK EEG] gaze: {gaze}   (A/W/D/S, C)", (10, h - 26), st.YELLOW)
             if sim:
                 st.draw_sim(screen, sim_area, sim, driver.current, small)
+            if args.mock_car:
+                small.draw(screen, "[MOCK CAR] K / L = lose the link (write error / no echo)", (10, h - 50),
+                           st.YELLOW)
+            st.link_banner(screen, car)
             st.focus_hint(screen)
             pygame.display.flip()
     finally:
-        driver.stop()
-        ctrl.close()
-        src.close()
-        car.close()
-        pygame.quit()
+        shutdown(screen if "screen" in locals() else None, driver, ctrl, src, car)
         print(f"[INFO] Log saved: {log_path}")
+
+
+def shutdown(screen, driver, ctrl, src, car):
+    """ESC, --duration or an exception: stop the car and confirm the STOP (up to 2 s)."""
+    driver.stop()
+    ctrl.close()
+    src.close()
+    if screen is not None and not car.mock:
+        st.exit_screen(screen, ["STOP ..."])
+    ok = car.close(confirm_s=2.0)
+    if screen is not None and not ok and not car.mock:
+        st.exit_screen(screen, ["STOP 未確認：請關車子電源", "STOP NOT CONFIRMED - TURN THE CAR OFF"], st.RED, 4.0)
+    pygame.quit()
 
 
 if __name__ == "__main__":

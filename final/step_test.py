@@ -21,9 +21,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core import CarController  # noqa: E402
 from final.car_driver import StepDriver  # noqa: E402
-from final.config import load_profile, save_profile  # noqa: E402
+from final.car_link import CarLink  # noqa: E402
+from final.config import CAR_NAME, load_profile, save_profile  # noqa: E402
 
 KEY = {"w": "forward", "a": "left", "d": "right"}
 
@@ -32,11 +32,12 @@ def main():
     p = argparse.ArgumentParser(description="Tune step durations")
     p.add_argument("--profile", default="default")
     p.add_argument("--port", default=None)
+    p.add_argument("--car-name", default=CAR_NAME)
     p.add_argument("--mock-car", action="store_true")
     args = p.parse_args()
 
     prof = load_profile(args.profile)
-    car = CarController(port=args.port, mock=args.mock_car)
+    car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name)
     car.stop()
     drv = StepDriver(car, prof["step_s"], settle_s=0.0)
     try:

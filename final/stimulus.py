@@ -9,6 +9,7 @@ power during use: dropped frames blur the SSVEP.
 """
 
 import math
+import time
 from typing import Dict, Optional, Tuple
 
 import pygame
@@ -76,6 +77,44 @@ def focus_hint(screen):
     pygame.draw.rect(screen, YELLOW, r.inflate(24, 10))
     _hint_text.draw(screen, "點一下此視窗（切英文輸入）  CLICK THIS WINDOW", (screen.get_width() // 2, 8),
                     BLACK, "midtop")
+
+
+_banner_text = None
+_BANNER = {"lost": (RED, WHITE), "warn": (YELLOW, BLACK), "info": (GREEN, BLACK)}
+
+
+def link_banner(screen, link) -> None:
+    """Car link state (final/car_link.CarLink.status) as a banner near the top: red when the
+    link is lost, yellow when the car never answers, green right after a reconnect."""
+    global _banner_text
+    level, msg = link.status()
+    if level not in _BANNER:
+        return
+    if _banner_text is None:
+        _banner_text = Text(max(22, screen.get_height() // 22), mono=False, zh=True)
+    bg, fg = _BANNER[level]
+    pos = (screen.get_width() // 2, int(screen.get_height() * 0.08))
+    r = _banner_text.draw(screen, msg, pos, fg, "midtop")
+    pygame.draw.rect(screen, bg, r.inflate(40, 16))
+    _banner_text.draw(screen, msg, pos, fg, "midtop")
+
+
+def exit_screen(screen, lines, color=WHITE, hold_s: float = 0.0):
+    """Full-screen message while the program shuts down (e.g. waiting for the STOP echo)."""
+    try:
+        t = Text(max(22, screen.get_height() // 22), mono=False, zh=True)
+        screen.fill(BLACK)
+        y = screen.get_height() // 3
+        for s in lines:
+            r = t.draw(screen, s, (screen.get_width() // 2, y), color, "midtop")
+            y = r.bottom + 12
+        pygame.display.flip()
+        t_end = time.time() + hold_s
+        while time.time() < t_end:
+            pygame.event.pump()
+            time.sleep(0.05)
+    except Exception:
+        pass
 
 
 _beep_sound = None

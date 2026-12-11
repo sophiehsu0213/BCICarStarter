@@ -12,6 +12,8 @@ Pass criteria (exit code 0 only if all hold, every round):
   blink3 5 -> right >= 4, wrong <= 1   | natural blinks 30 s (and talk 30 s) -> 0 steps
   blink3 x3 back to back (0.3 s pause) -> exactly 3 right; blink2 x3 with peaks combo_gap_s + 0.15 s
   apart -> exactly 3 left (closer doubles merge: only the largest combo is sent without waiting)
+Pause gesture (profiles with pause_hold_s > 0): hold a clench 2 s -> PAUSED, no step; a clench
+while paused -> no step; hold again -> ARMED, no step; the next clench steps again.
 Mode B (--turns ssvep): clench 5 -> forward 5; gaze left / right 10 s -> >= 3 correct,
 <= 1 wrong after the first window; centre 30 s -> <= 1 step.
 Latency = from the end of the clench / last blink to the command (mean, max).
@@ -111,6 +113,30 @@ def main():
         label = hp["actions"].get(f"blink{k}", "")
         return cnt[label], len(seg) - cnt[label], dict(cnt)
 
+    def all_between(s0, s1):
+        with ctrl.lock:
+            return [h for h in ctrl.history if s0 <= h["end"] < s1]
+
+    def pause_block(hold_s):
+        """Hold -> paused; clench -> nothing; hold -> armed; clench -> forward. Returns (ok, text)."""
+        wait_idle()
+        time.sleep(1.0)
+        res = []
+        for what, dur in (("hold", hold_s + 0.5), ("clench", 0.7), ("hold", hold_s + 0.5), ("clench", 0.7)):
+            s, e = src.mock_clench(dur_s=dur, uv=rnd_.uniform(18.0, 30.0))
+            time.sleep(max(0.0, (e - src.n_total) / fs) + 2.5)
+            seg = all_between(s, src.n_total)
+            res.append((what, [(h["event"], h["label"], h["executed"]) for h in seg], ctrl.armed))
+        fwd = hp["actions"].get("clench", "forward")
+        want = [("hold", [("clench_hold", "pause", False)], False),
+                ("clench", [("clench", fwd, False)], False),
+                ("hold", [("clench_hold", "resume", False)], True),
+                ("clench", [("clench", fwd, True)], True)]
+        ok = res == want
+        def show(got):          # event/label, * = executed (a step was sent)
+            return ",".join(ev + "/" + (lb or "-") + ("*" if ex else "") for ev, lb, ex in got) or "nothing"
+        return ok, "; ".join(f"{w} {show(got)} -> {'ARMED' if arm else 'PAUSED'}" for w, got, arm in res)
+
     def gaze_block(label, seconds):
         src.mock_freq = prof["freqs"].get(label)
         s0 = src.n_total
@@ -132,6 +158,11 @@ def main():
             ok = hits == 5 and wrong == 0
             print(f"  clench  x5 -> {label}: {hits} correct, {wrong} wrong {cnt}  {'PASS' if ok else 'FAIL'}")
             passed &= ok
+            hold = float(hp.get("pause_hold_s") or 0.0)
+            if hold:
+                ok, text = pause_block(hold)
+                print(f"  pause gesture (hold {hold + 0.5:g} s): {text}  {'PASS' if ok else 'FAIL'}")
+                passed &= ok
             if args.turns == "blink":
                 for k in (2, 3):
                     label = hp["actions"].get(f"blink{k}", "")

@@ -22,6 +22,10 @@ CYGNUS_CHANNELS = ("Fp1", "Fp2", "T7", "T8", "O1", "O2", "Fz", "Pz")
 LABELS = ("left", "forward", "right")
 CAR_CMD = {"forward": "1", "left": "3", "right": "4"}
 
+# Bluetooth name of the lab car in use (12/8: CECNL1, MAC 00:22:04:00:08:9E, COM7 on the laptop);
+# --car-name overrides. Used to find the car's COM port when --port is not given.
+CAR_NAME = "CECNL1"
+
 DEFAULT_PROFILE = {
     "name": "default",
     # Flicker frequency (Hz) of each on-screen target. Avoid pairs where one is a
@@ -52,6 +56,8 @@ DEFAULT_PROFILE = {
         "clench_uv": 6.0,              # 2nd-largest in-band RMS over the usable channels must exceed this ...
         "clench_min_s": 0.3,           # ... for this long = one clench (one step)
         "clench_release_s": 0.2,       # below threshold this long before the next clench counts
+        "pause_hold_s": 1.5,           # clench held this long = pause / resume (no step); then a normal
+                                       # clench fires on release. 0 = no pause gesture (fires at clench_min_s)
         "blink_channel": "Fp1",
         "blink_uv": 80.0,              # blink peak height on the low-passed blink channel
         "combo_gap_s": 0.7,            # blinks closer than this belong to the same combo

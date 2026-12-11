@@ -11,8 +11,13 @@ by clench, so the control still contains EEG.
   python -m final.hybrid_car --profile mockhybrid --mock-eeg --mock-car --windowed
 
 Keys: SPACE arm / disarm, ESC quit, R reset the simulated car.
-Mock EEG: J = clench, B = single blink, N = double blink, M = triple blink;
-          mode B also A / D = look left / right, S = centre.
+Pause gesture (legal in the race): hold a clench for pause_hold_s (1.5 s) = disarm / arm;
+  it never steps, and an ordinary clench therefore fires on release.
+Mock EEG: J = clench, H = held clench (pause), B = single blink, N = double blink, M = triple
+          blink; mode B also A / D = look left / right, S = centre.
+Mock car: K / L = simulate a lost car link (write error / no echo).
+The car link (final/car_link.py) is watched: if it drops, the program disarms, drops queued
+commands, shows a red banner, reconnects on its own and stays DISARMED until re-armed.
 """
 
 import argparse
@@ -24,11 +29,12 @@ import pygame
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core import CarController  # noqa: E402
 from final.car_driver import SimCar, StepDriver  # noqa: E402
-from final.config import LOG_DIR, load_profile  # noqa: E402
+from final.car_link import CarLink  # noqa: E402
+from final.config import CAR_NAME, LOG_DIR, load_profile  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
 from final.hybrid import HybridController  # noqa: E402
+from final.ssvep_car import shutdown  # noqa: E402
 from final import stimulus as st  # noqa: E402
 
 EVENT_NAMES = {"clench": "CLENCH", "blink1": "BLINK x1", "blink2": "BLINK x2", "blink3": "BLINK x3",
@@ -50,7 +56,8 @@ def main():
     p.add_argument("--profile", default="default")
     p.add_argument("--turns", choices=("blink", "ssvep"), default="blink",
                    help="blink = blink combos turn (default); ssvep = SSVEP turns, clench forward (mode B)")
-    p.add_argument("--port", default=None)
+    p.add_argument("--port", default=None, help="Car serial port, e.g. COM7 (default: find --car-name, then scan)")
+    p.add_argument("--car-name", default=CAR_NAME, help=f"Bluetooth name of the car (default {CAR_NAME})")
     p.add_argument("--stream", default=None)
     p.add_argument("--mock-eeg", action="store_true")
     p.add_argument("--mock-car", action="store_true")
@@ -65,14 +72,18 @@ def main():
                                           if v and not (args.turns == "ssvep" and k.startswith("blink")))
           + ("; LEFT / RIGHT by SSVEP" if args.turns == "ssvep" else ""))
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
-    car = CarController(port=args.port, mock=args.mock_car)
+    car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name)
     car.stop()
     driver = StepDriver(car, prof["step_s"], prof["settle_s"])
     sim = SimCar() if (args.mock_car or args.sim) else None
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"hybrid_{prof['name']}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
     ctrl = HybridController(src, prof, driver, log_path, turns=args.turns)
+    ctrl.can_arm = lambda: car.usable
+    car.on_lost.append(ctrl.link_lost)
+    car.on_reconnect.append(ctrl.link_back)
     ctrl.start()
+    hold_s = float(hp.get("pause_hold_s") or 0.0)
 
     screen = st.open_window(args.windowed, "Hybrid BCI Car")
     w, h = screen.get_size()
@@ -100,14 +111,17 @@ def main():
                     if k == pygame.K_ESCAPE:
                         running = False
                     elif k == pygame.K_SPACE:
-                        ctrl.armed = not ctrl.armed
-                        if not ctrl.armed:
-                            driver.stop()
+                        ctrl.set_armed(not ctrl.armed)
                     elif sim and k == pygame.K_r:
                         sim.reset()
+                    elif args.mock_car and k in (pygame.K_k, pygame.K_l):          # simulate a lost link
+                        car.mock_fail("write" if k == pygame.K_k else "silent")
                     elif args.mock_eeg and k == pygame.K_j:
                         src.mock_clench()
                         ctrl.mock_event = "clench"
+                    elif args.mock_eeg and k == pygame.K_h:                       # held clench = pause gesture
+                        src.mock_clench(dur_s=hold_s + 0.5 if hold_s else 2.0)
+                        ctrl.mock_event = "clench_hold"
                     elif args.mock_eeg and k in (pygame.K_b, pygame.K_n, pygame.K_m):
                         n = {pygame.K_b: 1, pygame.K_n: 2, pygame.K_m: 3}[k]
                         src.mock_blinks(n)
@@ -137,9 +151,15 @@ def main():
                 pygame.draw.line(screen, st.GREY, (cx, cy - 12), (cx, cy + 12), 2)
 
             y = int(h * 0.06)
-            big.draw(screen, "ARMED" if ctrl.armed else "DISARMED (SPACE to arm)", (w // 2, y),
+            arm_hint = f"SPACE / clench {hold_s:g} s" if hold_s else "SPACE"
+            big.draw(screen, "ARMED" if ctrl.armed else f"DISARMED ({arm_hint} to arm)", (w // 2, y),
                      st.GREEN if ctrl.armed else st.YELLOW, "midtop")
             y += big.font.get_linesize() + 10
+            held = ctrl.det.clench.hold_s(src.fs)
+            if hold_s and held >= 0.5:                                  # pause gesture in progress
+                small.draw(screen, f"clench held {held:3.1f} / {hold_s:g} s -> "
+                                   + ("PAUSE" if ctrl.armed else "RESUME"), (w // 2, y), st.CYAN, "midtop")
+            y += small.font.get_linesize() + 4
             for key, label in hp["actions"].items():
                 if not label or (targets and key.startswith("blink")):
                     continue
@@ -181,18 +201,18 @@ def main():
             if time.time() - ctrl.extra_t < 2.5:
                 warn.draw(screen, "眨太多下，請停 1 秒再重來  (TOO MANY BLINKS)", (px, y), st.RED)
             if args.mock_eeg:
-                keys = "J clench, B/N/M blink x1/x2/x3" + (", A/D/S gaze" if targets else "")
+                keys = "J clench, H hold clench, B/N/M blink x1/x2/x3" + (", A/D/S gaze" if targets else "")
                 small.draw(screen, f"[MOCK EEG] {keys}", (10, 10), st.YELLOW)
+            if args.mock_car:
+                small.draw(screen, "[MOCK CAR] K / L = lose the link (write error / no echo)", (10, h - 26),
+                           st.YELLOW)
             if sim:
                 st.draw_sim(screen, sim_area, sim, driver.current, small)
+            st.link_banner(screen, car)
             st.focus_hint(screen)
             pygame.display.flip()
     finally:
-        driver.stop()
-        ctrl.close()
-        src.close()
-        car.close()
-        pygame.quit()
+        shutdown(screen, driver, ctrl, src, car)
         print(f"[INFO] Log saved: {log_path}")
 
 

@@ -24,7 +24,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # allow `python final/lab_day.py`
 
-from final.config import LOG_DIR, RECORDING_DIR, load_profile, ordered_freqs  # noqa: E402
+from final.config import CAR_NAME, LOG_DIR, RECORDING_DIR, load_profile, ordered_freqs  # noqa: E402
 from final.record_session import build_plan  # noqa: E402
 
 STEPS = ("check", "record", "calibrate", "verify", "drive")
@@ -340,9 +340,10 @@ def step_drive(args, ctx) -> bool:
         if mode == "sim":
             code = run_module(module, *base, "--mock-car", "--sim")
         else:
-            code = run_module(module, *base, *(["--port", args.port] if args.port else []))
+            code = run_module(module, *base, "--car-name", args.car_name,
+                              *(["--port", args.port] if args.port else []))
         if code != 0:
-            print(f"  [錯誤] {module} 結束碼 {code}；若是車子連不上，確認藍牙已配對、COM port 正確（--port）。")
+            print(f"  [錯誤] {module} 結束碼 {code}；若是車子連不上，確認藍牙已配對、車名（--car-name）或 COM port（--port）正確。")
         if car != "ask" or args.yes:
             return code == 0
         car = "ask"
@@ -363,7 +364,8 @@ def main():
     p.add_argument("--recording", default=None, help="Recording to calibrate (default: newest of the subject)")
     p.add_argument("--freqs", default=None, help="Record with these frequencies left,forward,right, e.g. 8,12,15")
     p.add_argument("--stream", default=None, help="LSL stream name keyword, e.g. Cygnus")
-    p.add_argument("--port", default=None, help="Car serial port, e.g. COM13 (default: auto-detect)")
+    p.add_argument("--port", default=None, help="Car serial port, e.g. COM7 (default: find --car-name, then scan)")
+    p.add_argument("--car-name", default=CAR_NAME, help=f"Bluetooth name of the car (default {CAR_NAME})")
     p.add_argument("--car", choices=("ask", "sim", "real"), default="ask",
                    help="Test drive with the simulated car, the real car, or ask (default)")
     p.add_argument("--mock-eeg", action="store_true", help="Synthetic EEG (no headset)")

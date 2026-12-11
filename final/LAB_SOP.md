@@ -5,6 +5,7 @@
 ## 出門前（筆電）
 - [ ] `final\run_mock.bat` 能開、fps 接近 60；插電、電源模式「最佳效能」
 - [ ] 車已藍牙配對（HC-05/06，PIN 1234/0000）；`py manual_test.py --list-ports` 看得到 COM
+- [ ] **CECNL1 = 目前這台車**（筆電上是 COM7）；程式預設用車名找 COM，換車加 `--car-name CECNL3` 或 `--port COM?`
 - [ ] 帶：筆電＋充電器、車＋充飽電池、導電膠、棉花棒、延長線、隨身碟（備份資料）
 
 ## 到實驗室架設（約 10 分鐘）
@@ -41,7 +42,9 @@ py -m final.lab_day --subject <名字> --freqs 8,12,15    # 換頻率重錄
 |---|---|
 | 找不到 stream | Cygnus 有沒有按開始串流？同網路？防火牆？`py manual_test.py --list-streams`；有多個時加 `--stream Cygnus` |
 | 通道「壞」 | 補膠、壓緊、檢查參考電極；Fp2/T7/T8 壞不影響（沒用到） |
-| 車不動 | 畫面要顯示 ARMED；藍牙 COM 錯 → `--port COM?`（`--list-ports` 查）；車子電池 |
+| 車不動 | 畫面要顯示 ARMED；黃條「車子沒有回應」＝連到的不是車或車沒開；COM 錯 → `--port COM?`（`--list-ports` 查）；車子電池 |
+| 紅條「車子斷線」 | 程式已自動停止（DISARMED）並重連；車若還在跑 → **直接關車子電源**。綠條「已重新連線」後按 SPACE 繼續 |
+| ESC 後紅畫面「STOP 未確認」 | 車可能沒收到停止 → **關車子電源** |
 | 畫面卡、fps 低 | 插電、關其他程式；不要用遠端桌面/SSH 跑刺激畫面 |
 | 按 SPACE 沒反應 | 點一下視窗、切英文輸入（Shift 或 Win+Space）；視窗在後面就點工作列把它叫到前面 |
 
@@ -79,7 +82,7 @@ py -m final.hybrid_car --profile <名字> --port COM?                # 直接開
 1. 提早到、照「架設」做完 → `lab_day --from check` 確認通道。
 2. 用**當天**資料：`lab_day --subject <名字>` 重錄＋校正＋驗證（帽子重戴後舊設定不一定準）；備案也重做 `--mode hybrid`。
 3. 上場：`py -m final.ssvep_car --profile <名字> --port COM?` → 起點按 SPACE。
-4. 有狀況先按 **SPACE（停）**，必要時 ESC。
+4. **車子失控 → 先按 SPACE，沒停就直接關車子電源**。混合式也可**咬牙撐 1.5 秒＝暫停／繼續**（不會前進）。
 5. 結束後備份 `final\recordings\`、`final\logs\`、`final\profiles\`。
 
 **離開實驗室前執行 `final\backup_to_home.bat`**（複製到 home 的 `BCI_final\lab_data\<日期>\<時間>\`，出現綠色 `[OK]` 才算完成；連不到 home 就先複製到隨身碟）。
