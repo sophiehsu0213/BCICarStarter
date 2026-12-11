@@ -29,8 +29,8 @@ import pygame
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # allow `python final/ssvep_car.py`
 
-from core import CarController  # noqa: E402
-from final.car_driver import SimCar, StepDriver  # noqa: E402
+from final.car_driver import (CAR_LOST, CAR_OK, CAR_UNREACHABLE, SimCar, StepDriver,  # noqa: E402
+                              connect_car, run_with_restart)
 from final.config import LOG_DIR, load_profile, ordered_freqs  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
 from final.ssvep import Decider, SSVEPClassifier, baseline_vector  # noqa: E402
@@ -122,16 +122,25 @@ def main():
     p.add_argument("--sim", action="store_true", help="Show the simulated car even with a real car")
     p.add_argument("--windowed", action="store_true", help="Run in a 1280x720 window instead of full screen")
     p.add_argument("--duration", type=float, default=0.0, help="Quit after this many seconds (0 = until ESC)")
+    p.add_argument("--no-restart", action="store_true",
+                   help="Quit instead of restarting when the car disconnects")
     args = p.parse_args()
+    result = run_with_restart(lambda: run(args), enabled=not args.no_restart)
+    sys.exit(0 if result == CAR_OK else 1)
 
+
+def run(args) -> str:
+    """One session. Returns CAR_OK (ESC / --duration), CAR_LOST or CAR_UNREACHABLE."""
     prof = load_profile(args.profile)
     labels, freqs = ordered_freqs(prof)
     freq_of = dict(zip(labels, freqs))
     print("[INFO] Targets: " + ", ".join(f"{lb}={f:g}Hz" for lb, f in freq_of.items()))
 
-    src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
-    car = CarController(port=args.port, mock=args.mock_car)
+    car = connect_car(args.port, args.mock_car)
+    if car is None:
+        return CAR_UNREACHABLE
     car.stop()
+    src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
     driver = StepDriver(car, prof["step_s"], prof["settle_s"])
     sim = SimCar() if (args.mock_car or args.sim) else None
 
@@ -164,6 +173,7 @@ def main():
     frame_times = []
     mock_gaze = None
     running = True
+    result = CAR_OK
     try:
         while running:
             for ev in pygame.event.get():
@@ -190,6 +200,10 @@ def main():
             now = time.perf_counter()
             t = now - t0
             if args.duration and t >= args.duration:
+                running = False
+            if car.disconnected:
+                print("[WARN] Car disconnected: stopping this session.")
+                result = CAR_LOST
                 running = False
             dt = clock.tick() / 1000.0
             frame_times.append(now)
@@ -252,6 +266,7 @@ def main():
         car.close()
         pygame.quit()
         print(f"[INFO] Log saved: {log_path}")
+    return result
 
 
 if __name__ == "__main__":

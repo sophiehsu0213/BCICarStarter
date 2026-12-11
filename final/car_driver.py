@@ -16,6 +16,44 @@ from typing import Dict, Optional
 
 from .config import CAR_CMD
 
+# Result of one car-program session (see run_with_restart)
+CAR_OK = "ok"                    # ESC / window closed / --duration reached
+CAR_LOST = "lost"                # the car disconnected while driving
+CAR_UNREACHABLE = "unreachable"  # a real car was requested but its port could not be opened
+
+
+def connect_car(port: Optional[str], mock: bool):
+    """CarController, or None if a real car was requested but could not be opened
+    (CarController itself would silently fall back to mock mode)."""
+    from core import CarController
+    car = CarController(port=port, mock=mock)
+    if not mock and car.mock:
+        return None
+    return car
+
+
+def run_with_restart(run_once, enabled: bool = True, wait_s: float = 3.0, max_unreachable: int = 10) -> str:
+    """Run one session after another until it ends normally (CAR_OK).
+    CAR_LOST -> restart (the new session starts DISARMED: press SPACE again).
+    CAR_UNREACHABLE -> retry; give up after max_unreachable tries in a row."""
+    unreachable = 0
+    while True:
+        result = run_once()
+        if result == CAR_OK or not enabled:
+            return result
+        if result == CAR_UNREACHABLE:
+            unreachable += 1
+            if unreachable >= max_unreachable:
+                print(f"[FAIL] Car still unreachable after {unreachable} tries: giving up. "
+                      "Check car power / Bluetooth pairing / --port, then start again.")
+                return result
+            print(f"[WARN] Car not reachable (try {unreachable}/{max_unreachable}); retrying in {wait_s:g} s ...")
+        else:
+            unreachable = 0
+            print(f"[WARN] Car disconnected: program stopped. Restarting in {wait_s:g} s "
+                  "(the car starts DISARMED: press SPACE to drive again) ...")
+        time.sleep(wait_s)
+
 
 class StepDriver:
     def __init__(self, car, step_s: Dict[str, float], settle_s: float = 0.3):
