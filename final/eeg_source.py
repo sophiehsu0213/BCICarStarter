@@ -201,6 +201,19 @@ class EEGSource:
         ev = self._schedule({"kind": "emg", "dur_s": dur_s, "uv": uv}, lead_s)
         return ev["start"], ev["end"]
 
+    def mock_clenches(self, n: int = 1, dur_s: Tuple[float, float] = (0.4, 0.6),
+                      gap_s: Tuple[float, float] = (0.3, 0.5), uv: Tuple[float, float] = (18.0, 30.0),
+                      lead_s: float = 0.05) -> Tuple[int, int]:
+        """n clenches with random length and relax gaps (end -> next start). Returns (first start, last end)."""
+        rng, t, first, last = self._art_rng, lead_s, None, None
+        for k in range(n):
+            d = rng.uniform(*dur_s)
+            ev = self._schedule({"kind": "emg", "dur_s": d, "uv": rng.uniform(*uv)}, t)
+            first = ev["start"] if first is None else first
+            last = ev["end"]
+            t += d + rng.uniform(*gap_s)
+        return first, last
+
     def mock_blinks(self, n: int = 1, gap_s: Tuple[float, float] = (0.3, 0.45),
                     uv: Tuple[float, float] = (120.0, 190.0), lead_s: float = 0.05) -> Tuple[int, int]:
         """n blinks (positive Fp1 peaks, ~140 ms wide) with random gaps between peaks.

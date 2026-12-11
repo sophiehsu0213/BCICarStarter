@@ -14,6 +14,9 @@ Pass criteria (exit code 0 only if all hold, every round):
   apart -> exactly 3 left (closer doubles merge: only the largest combo is sent without waiting)
 Pause gesture (profiles with pause_hold_s > 0): hold a clench 2 s -> PAUSED, no step; a clench
 while paused -> no step; hold again -> ARMED, no step; the next clench steps again.
+Clench combos (profile turns_by "clench", the default since 12/11): clench x1 / x2 / x3, 5 each
+-> forward / left (>= 4, wrong <= 1) / right (>= 4, wrong <= 1); 3 combos back to back -> exactly 3;
+4 clenches -> one right + "too many" (combos must be > clench_combo_gap_s apart); single blinks 30 s and talk/swallow EMG 30 s -> 0 steps.
 Mode B (--turns ssvep): clench 5 -> forward 5; gaze left / right 10 s -> >= 3 correct,
 <= 1 wrong after the first window; centre 30 s -> <= 1 step.
 Latency = from the end of the clench / last blink to the command (mean, max).
@@ -32,7 +35,7 @@ from core import CarController  # noqa: E402
 from final.car_driver import StepDriver  # noqa: E402
 from final.config import LOG_DIR, load_profile  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
-from final.hybrid import HybridController, max_combo  # noqa: E402
+from final.hybrid import HybridController, max_combo, turns_by  # noqa: E402
 
 
 def main():
@@ -40,13 +43,20 @@ def main():
     p.add_argument("--profile", default="mockhybrid")
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--turns", choices=("blink", "ssvep"), default="blink")
-    p.add_argument("--talk", action="store_true", help="Add 30 s of small EMG bursts (talking / swallowing)")
+    p.add_argument("--turns-by", choices=("clench", "blink"), default=None,
+                   help="Override the profile's hybrid.turns_by (default: the profile's, normally clench)")
+    p.add_argument("--talk", action="store_true",
+                   help="Add 30 s of small EMG bursts (talking / swallowing); always on with turns_by clench")
     p.add_argument("--seed", type=int, default=None)
     args = p.parse_args()
 
     rnd_ = random.Random(args.seed)
     prof = load_profile(args.profile)
     hp = prof["hybrid"]
+    if args.turns_by:
+        hp["turns_by"] = args.turns_by
+    by = "ssvep" if args.turns == "ssvep" else turns_by(hp)
+    print(f"[INFO] turns by {by}")
     src = EEGSource(mock=True).start()
     car = CarController(mock=True)
     car.send_command = lambda c, force=False: True
@@ -137,6 +147,22 @@ def main():
             return ",".join(ev + "/" + (lb or "-") + ("*" if ex else "") for ev, lb, ex in got) or "nothing"
         return ok, "; ".join(f"{w} {show(got)} -> {'ARMED' if arm else 'PAUSED'}" for w, got, arm in res)
 
+    def clench_burst(k, groups, pause_s):
+        """`groups` k-clench combos back to back, pause_s from one group's last release to the next."""
+        wait_idle()
+        time.sleep(1.0)
+        s0 = src.n_total
+        lead = 0.05
+        for _ in range(groups):
+            _, e = src.mock_clenches(k, lead_s=lead)
+            lead = (e - src.n_total) / fs + pause_s
+        time.sleep(max(0.0, (e - src.n_total) / fs) + 3.0)
+        with ctrl.lock:
+            seg = [h for h in ctrl.history if s0 <= h["end"] < src.n_total]
+        ex = [h for h in seg if h["executed"]]
+        cnt = collections.Counter(h["label"] for h in ex)
+        return cnt, collections.Counter(h["event"] for h in seg)
+
     def gaze_block(label, seconds):
         src.mock_freq = prof["freqs"].get(label)
         s0 = src.n_total
@@ -154,7 +180,8 @@ def main():
         for r in range(1, args.rounds + 1):
             print(f"=== round {r} ===")
             label = hp["actions"].get("clench", "forward")
-            hits, wrong, cnt = event_block("clench", label, clench)
+            fire1 = (lambda: src.mock_clenches(1)) if by == "clench" else clench
+            hits, wrong, cnt = event_block("clench", label, fire1)
             ok = hits == 5 and wrong == 0
             print(f"  clench  x5 -> {label}: {hits} correct, {wrong} wrong {cnt}  {'PASS' if ok else 'FAIL'}")
             passed &= ok
@@ -163,7 +190,33 @@ def main():
                 ok, text = pause_block(hold)
                 print(f"  pause gesture (hold {hold + 0.5:g} s): {text}  {'PASS' if ok else 'FAIL'}")
                 passed &= ok
-            if args.turns == "blink":
+            if by == "clench":
+                for k in (2, 3):
+                    label = hp["actions"].get(f"clench{k}", "")
+                    hits, wrong, cnt = event_block(f"clench{k}", label, lambda k=k: src.mock_clenches(k))
+                    ok = hits >= 4 and wrong <= 1
+                    print(f"  clench{k} x5 -> {label}: {hits} correct, {wrong} wrong {cnt}  {'PASS' if ok else 'FAIL'}")
+                    passed &= ok
+                gap = float(hp.get("clench_combo_gap_s", 0.8))
+                for k, pause in ((3, gap + 0.4), (2, gap + 0.4), (1, gap + 0.4)):
+                    # groups must be more than clench_combo_gap_s apart: a clench sooner after a full combo
+                    # is "too many" (a single clench is mapped, so it cannot be told from a new group)
+                    label = hp["actions"].get("clench" if k == 1 else f"clench{k}", "")
+                    cnt, evs = clench_burst(k, 3, pause)
+                    ok = cnt[label] == 3 and sum(cnt.values()) == 3
+                    print(f"  clench{k if k > 1 else ''} x3 back to back ({pause:.2f} s pause) -> {label}: "
+                          f"{dict(cnt)}  {'PASS' if ok else 'FAIL'}")
+                    passed &= ok
+                cnt, evs = clench_burst(4, 1, 0.0)
+                ok = cnt == collections.Counter({hp["actions"].get("clench3", "right"): 1}) and evs["clench_extra"] >= 1
+                print(f"  clench x4 -> one {hp['actions'].get('clench3', 'right')} + 'too many': {dict(cnt)} "
+                      f"events {dict(evs)}  {'PASS' if ok else 'FAIL'}")
+                passed &= ok
+                n, bad, cnt = quiet_block(30.0, lambda: src.mock_blinks(1), (3.0, 4.5))
+                ok = bad == 0
+                print(f"  natural single blinks 30s ({n} blinks, ignored): {bad} unwanted {cnt}  {'PASS' if ok else 'FAIL'}")
+                passed &= ok
+            elif args.turns == "blink":
                 for k in (2, 3):
                     label = hp["actions"].get(f"blink{k}", "")
                     hits, wrong, cnt = event_block(f"blink{k}", label, lambda k=k: src.mock_blinks(k), gap=(3.0, 3.8))
@@ -197,7 +250,7 @@ def main():
                 ok = len(bad) <= 1
                 print(f"  centre 30s: {len(bad)} unwanted  {'PASS' if ok else 'FAIL'}")
                 passed &= ok
-            if args.talk:
+            if args.talk or by == "clench":
                 n, bad, cnt = quiet_block(30.0, lambda: src.mock_clench(dur_s=rnd_.uniform(0.1, 0.25),
                                                                        uv=rnd_.uniform(3.0, 6.0)), (0.4, 1.5))
                 ok = bad == 0

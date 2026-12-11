@@ -1,7 +1,9 @@
 """
-Hybrid backup car: jaw clench and blink combos (default: clench = FORWARD one
-step, blink twice = LEFT, blink three times = RIGHT; single blinks do nothing).
-Mapping and thresholds live in the profile's "hybrid" section (hybrid_calibrate).
+Hybrid car: jaw clench combos (default since 12/11: clench once = FORWARD one step,
+twice = LEFT, three times = RIGHT; pause >= 1 s between commands; blinks ignored).
+Profile hybrid.turns_by = "blink" gives the older mapping (clench = FORWARD, blink twice
+= LEFT, blink three times = RIGHT). Mapping and thresholds live in the profile's
+"hybrid" section (hybrid_calibrate).
 
 Mode B (--turns ssvep): LEFT / RIGHT by SSVEP (two flickering targets), FORWARD
 by clench, so the control still contains EEG.
@@ -13,8 +15,8 @@ by clench, so the control still contains EEG.
 Keys: SPACE arm / disarm, ESC quit, R reset the simulated car.
 Pause gesture (legal in the race): hold a clench for pause_hold_s (1.5 s) = disarm / arm;
   it never steps, and an ordinary clench therefore fires on release.
-Mock EEG: J = clench, H = held clench (pause), B = single blink, N = double blink, M = triple
-          blink; mode B also A / D = look left / right, S = centre.
+Mock EEG: J = clench (press 2 / 3 times quickly for a combo), H = held clench (pause),
+          B / N / M = blink x1 / x2 / x3; mode B also A / D = look left / right, S = centre.
 Mock car: K / L = simulate a lost car link (write error / no echo).
 The car link (final/car_link.py) is watched: if it drops, the program disarms, drops queued
 commands, shows a red banner, reconnects on its own and stays DISARMED until re-armed.
@@ -33,12 +35,12 @@ from final.car_driver import SimCar, StepDriver  # noqa: E402
 from final.car_link import CarLink  # noqa: E402
 from final.config import CAR_NAME, LOG_DIR, load_profile  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
-from final.hybrid import HybridController  # noqa: E402
+from final.hybrid import HybridController, active_actions, turns_by  # noqa: E402
 from final.ssvep_car import shutdown  # noqa: E402
 from final import stimulus as st  # noqa: E402
 
-EVENT_NAMES = {"clench": "CLENCH", "blink1": "BLINK x1", "blink2": "BLINK x2", "blink3": "BLINK x3",
-               "blink4": "BLINK x4"}
+EVENT_NAMES = {"clench": "CLENCH x1", "clench2": "CLENCH x2", "clench3": "CLENCH x3",
+               "blink1": "BLINK x1", "blink2": "BLINK x2", "blink3": "BLINK x3", "blink4": "BLINK x4"}
 
 
 def bar(screen, text, x, y, w, label, value, thr, vmax, col=st.CYAN):
@@ -58,6 +60,8 @@ def main():
                    help="blink = blink combos turn (default); ssvep = SSVEP turns, clench forward (mode B)")
     p.add_argument("--port", default=None, help="Car serial port, e.g. COM7 (default: find --car-name, then scan)")
     p.add_argument("--car-name", default=CAR_NAME, help=f"Bluetooth name of the car (default {CAR_NAME})")
+    p.add_argument("--turns-by", choices=("clench", "blink"), default=None,
+                   help="Override the profile's hybrid.turns_by (clench combos or blink combos turn)")
     p.add_argument("--stream", default=None)
     p.add_argument("--mock-eeg", action="store_true")
     p.add_argument("--mock-car", action="store_true")
@@ -68,9 +72,13 @@ def main():
 
     prof = load_profile(args.profile)
     hp = prof["hybrid"]
-    print("[INFO] Mapping: " + ", ".join(f"{EVENT_NAMES.get(k, k)} = {v.upper()}" for k, v in hp["actions"].items()
-                                          if v and not (args.turns == "ssvep" and k.startswith("blink")))
-          + ("; LEFT / RIGHT by SSVEP" if args.turns == "ssvep" else ""))
+    if args.turns_by:
+        hp["turns_by"] = args.turns_by
+    acts = active_actions(hp, args.turns)
+    combos = args.turns != "ssvep" and turns_by(hp) == "clench"
+    print("[INFO] Mapping: " + ", ".join(f"{EVENT_NAMES.get(k, k)} = {v.upper()}" for k, v in acts.items())
+          + ("; LEFT / RIGHT by SSVEP" if args.turns == "ssvep" else "")
+          + (f"; pause >= {hp['clench_combo_gap_s']:g} s between commands" if combos else ""))
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
     car = CarLink(port=args.port, mock=args.mock_car, car_name=args.car_name)
     car.stop()
@@ -98,6 +106,7 @@ def main():
     cx, cy = w // 2, int(h * 0.55)
 
     clock = pygame.time.Clock()
+    mock_end = 0                                   # sample where the last mock clench ends
     t0 = time.perf_counter()
     frame_times = []
     running = True
@@ -116,8 +125,9 @@ def main():
                         sim.reset()
                     elif args.mock_car and k in (pygame.K_k, pygame.K_l):          # simulate a lost link
                         car.mock_fail("write" if k == pygame.K_k else "silent")
-                    elif args.mock_eeg and k == pygame.K_j:
-                        src.mock_clench()
+                    elif args.mock_eeg and k == pygame.K_j:          # quick presses queue up (combo)
+                        lead = max(0.05, (mock_end - src.n_total) / src.fs + 0.35)
+                        _, mock_end = src.mock_clench(dur_s=0.45, lead_s=lead)
                         ctrl.mock_event = "clench"
                     elif args.mock_eeg and k == pygame.K_h:                       # held clench = pause gesture
                         src.mock_clench(dur_s=hold_s + 0.5 if hold_s else 2.0)
@@ -160,9 +170,7 @@ def main():
                 small.draw(screen, f"clench held {held:3.1f} / {hold_s:g} s -> "
                                    + ("PAUSE" if ctrl.armed else "RESUME"), (w // 2, y), st.CYAN, "midtop")
             y += small.font.get_linesize() + 4
-            for key, label in hp["actions"].items():
-                if not label or (targets and key.startswith("blink")):
-                    continue
+            for key, label in acts.items():
                 active = driver.current == label
                 small.draw(screen, f"{EVENT_NAMES.get(key, key):>9} = {label.upper()}", (px, y),
                            st.GREEN if active else st.WHITE)
@@ -170,11 +178,20 @@ def main():
             if targets:
                 small.draw(screen, "   SSVEP = LEFT / RIGHT (look at the target)", (px, y), st.WHITE)
                 y += small.font.get_linesize() + 2
+            if combos:
+                warn.draw(screen, f"每組之間停 1 秒  (PAUSE {max(1.0, hp['clench_combo_gap_s']):g} s BETWEEN COMMANDS)",
+                          (px, y), st.GREY)
+                y += warn.font.get_linesize() + 2
             y += 10
             vmax = max(3.0 * hp["clench_uv"], 1.0)
             bar(screen, small, px, y, bar_w, "EMG (clench)", ctrl.det.env, hp["clench_uv"], vmax)
             y += small.font.get_linesize() + 4
-            if not targets:
+            if combos:
+                n_c = len(ctrl.det.ccombo.hits)
+                small.draw(screen, "clenches in combo: " + ("o " * n_c if n_c else "-"), (px, y),
+                           st.CYAN if n_c else st.GREY)
+                y += small.font.get_linesize() + 4
+            elif not targets:
                 bar(screen, small, px, y, bar_w, "Fp1 (blink)", max(0.0, ctrl.det.combo.det.last_peak_uv),  # window max
                     hp["blink_uv"], 2.5 * hp["blink_uv"])
                 y += small.font.get_linesize() + 4
@@ -190,18 +207,20 @@ def main():
                 y += small.font.get_linesize() + 4
             n_ok, n_all = int(ctrl.det.valid.sum()), len(ctrl.det.valid)
             fps = (len(frame_times) - 1) / (frame_times[-1] - frame_times[0]) if len(frame_times) > 10 else 0
-            blink_ok = ctrl.det.combo.det.signal_ok
-            small.draw(screen, f"channels {n_ok}/{n_all}  Fp1 {ctrl.det.combo.det.signal_msg}  "
-                               f"steps {driver.n_steps}  {fps:4.0f} fps", (px, y),
+            blink_ok = combos or targets or ctrl.det.combo.det.signal_ok      # Fp1 matters only for blinks
+            fp1 = "" if combos or targets else f"Fp1 {ctrl.det.combo.det.signal_msg}  "
+            small.draw(screen, f"channels {n_ok}/{n_all}  {fp1}steps {driver.n_steps}  {fps:4.0f} fps", (px, y),
                        st.WHITE if blink_ok and n_ok >= 2 else st.YELLOW)
             y += small.font.get_linesize() + 8
             if time.time() - ctrl.last_event_t < 1.5:
                 big.draw(screen, ctrl.last_event.upper(), (px, y), st.GREEN)
                 y += big.font.get_linesize() + 4
             if time.time() - ctrl.extra_t < 2.5:
-                warn.draw(screen, "眨太多下，請停 1 秒再重來  (TOO MANY BLINKS)", (px, y), st.RED)
+                warn.draw(screen, "咬太多下，請停 1 秒再重來  (TOO MANY CLENCHES)" if combos else
+                          "眨太多下，請停 1 秒再重來  (TOO MANY BLINKS)", (px, y), st.RED)
             if args.mock_eeg:
-                keys = "J clench, H hold clench, B/N/M blink x1/x2/x3" + (", A/D/S gaze" if targets else "")
+                keys = ("J clench (x2 / x3 quickly = combo)" if combos else "J clench") + \
+                    ", H hold clench, B/N/M blink x1/x2/x3" + (", A/D/S gaze" if targets else "")
                 small.draw(screen, f"[MOCK EEG] {keys}", (10, 10), st.YELLOW)
             if args.mock_car:
                 small.draw(screen, "[MOCK CAR] K / L = lose the link (write error / no echo)", (10, h - 26),

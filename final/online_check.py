@@ -8,7 +8,8 @@ are sent (the step timing - busy, settle, refractory - is the same as driving).
 
   SSVEP : look at LEFT / FORWARD / RIGHT (red frame) x N, 8 s each, random order;
           look at the centre + 30 s x 2; eyes closed 10 s (beep = open).
-  hybrid: clench / blink twice / blink three times x N, 5 s each; relax 30 s;
+  hybrid: clench once / twice / three times x N (profile turns_by "clench", default) or
+          clench / blink twice / blink three times (turns_by "blink"), 5 s each; relax 30 s;
           read numbers aloud 15 s; swallow 3 times; turn the head 10 s.
           (--turns ssvep: clench, look LEFT, look RIGHT.)
   2 s pause between prompts; SPACE starts, ESC aborts (what was done is scored and saved).
@@ -44,7 +45,7 @@ from core import CarController  # noqa: E402
 from final.car_driver import StepDriver  # noqa: E402
 from final.config import LOG_DIR, RECORDING_DIR, load_profile, ordered_freqs  # noqa: E402
 from final.eeg_source import EEGSource, now  # noqa: E402
-from final.hybrid import HybridController  # noqa: E402
+from final.hybrid import HybridController, active_actions, turns_by  # noqa: E402
 from final.ssvep_car import Controller  # noqa: E402
 from final import stimulus as st  # noqa: E402
 
@@ -61,6 +62,7 @@ PROMPT = {"left": "Look at LEFT", "forward": "Look at FORWARD", "right": "Look a
           "idle": "Look at the centre +", "eyes_closed": "CLOSE your eyes - open them at the beep",
           "eyes_open": "Eyes open, look at the centre +", "pause": "Rest - look at the centre +",
           "clench": "CLENCH your jaw once", "blink2": "Blink TWICE", "blink3": "Blink THREE times",
+          "clench2": "CLENCH TWICE (short, quick)", "clench3": "CLENCH THREE times (short, quick)",
           "look_left": "Look at LEFT", "look_right": "Look at RIGHT",
           "relax": "Relax, look at the centre, blink naturally", "talk": "Read aloud: " + NUMBERS,
           "swallow": "Swallow 3 times (slowly)", "head": "Turn your head slowly left and right"}
@@ -70,7 +72,10 @@ TITLE_ZH = {"idle": "中央", "eyes_closed": "閉眼", "relax": "放鬆", "talk"
 
 
 # ------------------------------------------------------------------- plan
-def build_plan(mode, labels, reps, trial_s, pause_s, turns="blink", seed=None):
+COMMANDS = ("clench", "clench2", "clench3", "blink2", "blink3")
+
+
+def build_plan(mode, labels, reps, trial_s, pause_s, turns="blink", seed=None, by="blink"):
     """[(kind, seconds)]; kinds are PROMPT keys. Pauses between all prompts."""
     rng = random.Random(seed)
     if mode == "ssvep":
@@ -80,7 +85,8 @@ def build_plan(mode, labels, reps, trial_s, pause_s, turns="blink", seed=None):
         body = trials[:k // 3] + [("idle", QUIET_S["idle"])] + trials[k // 3:2 * k // 3] + \
             [("idle", QUIET_S["idle"])] + trials[2 * k // 3:] + [("eyes_closed", QUIET_S["eyes_closed"])]
     else:
-        kinds = ("clench", "look_left", "look_right") if turns == "ssvep" else ("clench", "blink2", "blink3")
+        kinds = ("clench", "look_left", "look_right") if turns == "ssvep" else \
+            (("clench", "clench2", "clench3") if by == "clench" else ("clench", "blink2", "blink3"))
         trials = [(kd, trial_s) for kd in kinds for _ in range(reps)]
         rng.shuffle(trials)
         k = len(trials)
@@ -103,14 +109,14 @@ def expected_label(kind, mode, actions):
         return kind if kind in ("left", "forward", "right") else ""
     if kind.startswith("look_"):
         return kind[5:]
-    return actions.get(kind, "") if kind in ("clench", "blink2", "blink3") else ""
+    return actions.get(kind, "") if kind in COMMANDS else ""
 
 
 def marker_of(kind, mode):
     """record_session / hybrid_calibrate marker names, so the recording can be re-analysed."""
     if mode == "ssvep":
         return {"eyes_closed": "eyes_closed", "eyes_open": "eyes_open", "pause": "pause"}.get(kind, f"stim:{kind}")
-    if kind in ("clench", "blink2", "blink3"):
+    if kind in COMMANDS:
         return f"do:{kind}"
     if kind.startswith("look_"):
         return f"stim:{kind[5:]}"
@@ -267,6 +273,8 @@ class MockOperator:
         src.mock_freq = self.prof["freqs"].get(look)
         if kind == "clench":
             src.mock_clench(dur_s=rng.uniform(0.5, 0.9), uv=rng.uniform(18.0, 30.0), lead_s=rng.uniform(0.5, 1.5))
+        elif kind in ("clench2", "clench3"):
+            src.mock_clenches(int(kind[-1]), lead_s=rng.uniform(0.5, 1.5))
         elif kind in ("blink2", "blink3"):
             lead = rng.uniform(0.5, 1.5)
             src.mock_blinks(int(kind[-1]), lead_s=lead)
@@ -313,10 +321,11 @@ def main():
     trial_s = args.trial_s or (5.0 if hybrid else 8.0)
     labels, freqs = ordered_freqs(prof)
     freq_of = dict(zip(labels, freqs))
-    actions = {k: v for k, v in prof["hybrid"]["actions"].items() if v} if hybrid else {}
-    plan = build_plan(args.mode, labels, args.reps, trial_s, args.pause_s, args.turns, args.seed)
+    actions = active_actions(prof["hybrid"], args.turns) if hybrid else {}
+    by = "ssvep" if args.turns == "ssvep" else turns_by(prof["hybrid"])
+    plan = build_plan(args.mode, labels, args.reps, trial_s, args.pause_s, args.turns, args.seed, by)
     total = sum(d for _, d in plan)
-    print(f"[INFO] online check, {args.mode}{' (turns: ' + args.turns + ')' if hybrid else ''}, profile "
+    print(f"[INFO] online check, {args.mode}{' (turns by: ' + by + ')' if hybrid else ''}, profile "
           f"{prof['name']}: {len(plan)} phases, about {total / 60:.1f} min")
 
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
@@ -442,8 +451,9 @@ def main():
             n_all = sum(1 for k, _ in plan if k != "pause")
             small.draw(screen, f"{n_done}/{n_all}   steps {len(steps)}   ESC = stop", (10, 10), st.GREY)
             if hybrid:
-                info = f"EMG {ctrl.det.env:5.1f}/{prof['hybrid']['clench_uv']:.1f} uV   " \
-                       f"Fp1 {ctrl.det.combo.det.last_peak_uv:5.0f}/{prof['hybrid']['blink_uv']:.0f} uV"
+                info = f"EMG {ctrl.det.env:5.1f}/{prof['hybrid']['clench_uv']:.1f} uV   " + (
+                    f"clenches in combo {len(ctrl.det.ccombo.hits)}" if ctrl.det.ccombo else
+                    f"Fp1 {ctrl.det.combo.det.last_peak_uv:5.0f}/{prof['hybrid']['blink_uv']:.0f} uV")
             else:
                 info = "score-baseline " + " ".join(f"{lb} {s:+.3f}" for lb, s in zip(ctrl.labels, ctrl.scores))
             small.draw(screen, info + ("   [MOCK EEG]" if mock else ""), (10, h - 26), st.GREY)
@@ -475,7 +485,7 @@ def main():
     classes, quiet, confusion, summary = score(segments, steps, args.mode, window_s, outputs)
     print_report(classes, quiet, confusion, summary)
     t_ref = segments[0]["t0"]
-    out = {"subject": subject, "profile": prof["name"], "mode": args.mode, "turns": args.turns if hybrid else None,
+    out = {"subject": subject, "profile": prof["name"], "mode": args.mode, "turns": args.turns if hybrid else None, "turns_by": by if hybrid else None,
            "mock": args.mock_eeg, "aborted": aborted, "reps": args.reps, "trial_s": trial_s,
            "criteria": CRITERIA, "summary": summary, "summary_line": summary_line(summary),
            "classes": classes, "quiet": quiet, "confusion": confusion,
