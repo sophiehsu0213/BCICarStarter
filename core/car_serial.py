@@ -33,6 +33,7 @@ class CarController:
         self.ser: Optional[serial.Serial] = None
         self.last_command: Optional[str] = None
         self.handshake_verified: bool = False
+        self.disconnected: bool = False   # set after a failed write; the program restarts on it
 
         if not self.mock:
             self._connect()
@@ -318,6 +319,9 @@ class CarController:
                 print(f"[MOCK CAR] Action: '{cmd}' -> {cmd_desc}")
             return True
 
+        if self.disconnected:
+            return False      # link already lost: don't block on more write timeouts
+
         if self.ser and self.ser.is_open:
             try:
                 # Anti-latency mechanism 2: Reset residual echo in RX buffer
@@ -343,6 +347,8 @@ class CarController:
                 return True
             except Exception as e:
                 print(f"[FAIL] [CAR] Failed to send command: {e}")
+                print("[FAIL] [CAR] Car connection lost.")
+                self.disconnected = True
                 return False
         return False
 
@@ -366,7 +372,8 @@ class CarController:
         """Safely close serial connection."""
         if self.ser and self.ser.is_open:
             try:
-                self.stop()
+                if not self.disconnected:
+                    self.stop()
                 self.ser.close()
                 print("[INFO] [CarController] Serial connection closed.")
             except Exception:
