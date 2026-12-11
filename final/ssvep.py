@@ -10,12 +10,13 @@ that frequency and its harmonics. Scores lie in 0..1.
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.signal import butter, filtfilt, iirnotch, sosfiltfilt
+from scipy.signal import butter, detrend, filtfilt, iirnotch, sosfiltfilt
 
 FB_BANDS = ((6.0, 45.0), (14.0, 45.0), (22.0, 45.0))
 SINGLE_BAND = ((6.0, 45.0),)
 
-# Windows whose channel exceeds this peak-to-peak (after mean removal) are
+# Windows whose channel exceeds this peak-to-peak (after removing the linear
+# trend, so slow electrode/REF drift alone does not reject a channel) are
 # treated as artifact-contaminated for that channel; constant channels are dead.
 MAX_PTP_UV = 1500.0
 MIN_STD_UV = 0.05
@@ -56,8 +57,14 @@ class SSVEPClassifier:
 
     @staticmethod
     def valid_channels(raw: np.ndarray) -> np.ndarray:
-        """Per-channel usable mask of a (C, N) window in uV (also used by lab_day's channel check)."""
-        x = raw - raw.mean(axis=1, keepdims=True)
+        """
+        Per-channel usable mask of a (C, N) window in uV (also used by lab_day's
+        channel check and the hybrid controller). The linear trend of each channel
+        is removed first, so a slow drift across the window (e.g. 2000 uV while the
+        reference settles) is not mistaken for an artifact; steps, rail hits and
+        large bursts still exceed MAX_PTP_UV, and flat channels fail MIN_STD_UV.
+        """
+        x = detrend(np.asarray(raw, dtype=np.float64), axis=1, type="linear")
         return (x.std(axis=1) > MIN_STD_UV) & (np.ptp(x, axis=1) < MAX_PTP_UV)
 
     def scores(self, raw: np.ndarray) -> Tuple[Optional[np.ndarray], np.ndarray]:
