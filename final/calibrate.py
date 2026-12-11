@@ -5,7 +5,11 @@ Offline calibration from a record_session.py file -> operator profile.
   python -m final.calibrate rec.npz --subject alice --no-save   # report only
 
 What it does
-  1. Channel check (dead / railed / noisy channels).
+  1. Channel check (dead / railed / noisy channels), then (--auto-channels, default)
+     a search for the best SSVEP channel combination: every 1-4 channel subset of the
+     usable EEG channels (no Fp1/Fp2, no Gyro/Acc) is scored with the profile's window,
+     and a subset replaces the profile's channels only if it is >= 5 points more
+     accurate and its best decision rule is not less safe.
   2. For each window length: classification accuracy (argmax of FBCCA scores)
      over sliding windows inside the STIM periods, plus the confusion matrix.
   3. Idle baseline: each target's mean score over "idle" (look at the centre)
@@ -23,9 +27,11 @@ import argparse
 import itertools
 import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
+from scipy.signal import filtfilt, sosfiltfilt
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -33,6 +39,14 @@ from final.config import LABELS, load_profile, save_profile  # noqa: E402
 from final.ssvep import Decider, SSVEPClassifier, alpha_ratio  # noqa: E402
 
 ONSET_SKIP_S = 0.3   # ignore the first part of each STIM period (SSVEP build-up)
+
+# Channel search (--auto-channels)
+NON_EEG_PREFIXES = ("Gyro", "Acc")      # Cygnus motion channels
+EOG_CHANNELS = ("Fp1", "Fp2")           # frontal: dominated by blinks, not SSVEP
+MAX_SUBSET = 4                          # largest channel combination tried
+MAX_EXHAUSTIVE_POOL = 6                 # <= 6 candidates: all 1..4 subsets (56); more: greedy forward
+PREFERRED = ("O1", "O2")                # ties go to combinations containing these
+MIN_GAIN = 0.05                         # switch only if >= 5 points more accurate than the profile's
 
 
 def load_recording(path: Path):
@@ -287,6 +301,189 @@ def search_rule(scored, labels, prof, max_wrong, max_idle_fp, base, closed=(), m
     return best, best[0]
 
 
+def channel_pool(rec, chans, override=None):
+    """
+    Candidate SSVEP channels: the recording's channels that are not DEAD/RAILED, minus the
+    motion channels (Gyro*/Acc*) and the blink-dominated Fp1/Fp2; `override` = comma list.
+    """
+    status = {r["channel"]: r["status"] for r in chans}
+    if override:
+        names = [c.strip() for c in override.split(",") if c.strip()]
+        missing = [c for c in names if c not in status]
+        if missing:
+            print(f"  [WARN] --channel-pool: {missing} not in the recording, ignored")
+    else:
+        names = [c for c in rec["ch_names"] if not c.startswith(NON_EEG_PREFIXES) and c not in EOG_CHANNELS]
+    return [c for c in names if c in status and status[c] != "DEAD/RAILED"]
+
+
+class PoolFeatures:
+    """
+    The windows score_epochs() would use, filtered once for every candidate channel, so each
+    channel combination only needs the CCA step (filtering and the validity check are per
+    channel, hence identical to SSVEPClassifier.scores on the subset). Batched over windows.
+    """
+
+    def __init__(self, rec, eps, pool_idx, freqs, prof, window_s):
+        fs = rec["fs"]
+        self.clf = clf = SSVEPClassifier(fs, freqs, prof["harmonics"], window_s, prof["fbcca"])
+        step = int(prof["update_s"] * fs)
+        data = rec["data"][pool_idx].astype(np.float64)
+        spans = []                                       # (kind, label, window ends), as score_epochs
+        for kind, lb, s, e in eps:
+            if kind == "stim":
+                spans.append(("stim", lb, range(s + int((ONSET_SKIP_S + window_s) * fs), e + 1, step)))
+            elif kind == "eyes_closed":
+                spans.append(("closed", lb, range(s + clf.n_need, e + 1, step)))
+        for s, e in no_flicker_spans(eps):
+            spans.append(("rest", "", range(s + clf.n_need, e + 1, step)))
+        self.spans, ends = [], []
+        for kind, lb, rng in spans:
+            r = [end for end in rng if end - clf.n_need >= 0]
+            self.spans.append((kind, lb, len(ends), len(ends) + len(r)))
+            ends += r
+        n_dec = len(range(0, clf.n_win, clf.decim))
+        self.valid = np.zeros((len(ends), len(pool_idx)), dtype=bool)
+        self.feats = [np.zeros((len(ends), len(pool_idx), n_dec)) for _ in clf.sos]
+        for w, end in enumerate(ends):
+            raw = data[:, end - clf.n_need:end]
+            self.valid[w] = clf.valid_channels(raw[:, -clf.n_win:])
+            x = filtfilt(*clf.notch, raw - raw.mean(axis=1, keepdims=True), axis=1)
+            for b, sos in enumerate(clf.sos):
+                self.feats[b][w] = sosfiltfilt(sos, x, axis=1)[:, -clf.n_win:][:, ::clf.decim]
+
+    def scores(self, sub):
+        """(n_windows, K) scores of channel subset `sub` (indices into the pool); NaN = no usable channel."""
+        clf, sub = self.clf, np.asarray(sub)
+        out = np.full((len(self.valid), len(clf.freqs)), np.nan)
+        pats, inv = np.unique(self.valid[:, sub], axis=0, return_inverse=True)
+        for p_i, pat in enumerate(pats):
+            if not pat.any():
+                continue
+            rows, chs = np.flatnonzero(inv.ravel() == p_i), sub[pat]
+            acc = np.zeros((len(rows), len(clf.freqs)))
+            for wt, f in zip(clf.weights, self.feats):
+                xb = np.swapaxes(f[rows][:, chs, :], 1, 2)                 # (R, n, k)
+                q, _ = np.linalg.qr(xb - xb.mean(axis=1, keepdims=True))
+                for i, qy in enumerate(clf.refs):
+                    rho = np.linalg.svd(np.swapaxes(q, 1, 2) @ qy, compute_uv=False)[:, 0]
+                    acc[:, i] += wt * np.minimum(rho, 1.0) ** 2
+            out[rows] = acc / clf.weights.sum()
+        return out
+
+    def scored(self, sub, n_labels):
+        """score_epochs()-shaped dict for channel subset `sub`."""
+        sc_all = self.scores(sub)
+        stim, closed, rest = [], [], []
+        for kind, lb, a, b in self.spans:
+            seq = sc_all[a:b]
+            seq = seq[~np.isnan(seq[:, 0])]
+            if not len(seq):
+                continue
+            {"stim": lambda: stim.append((lb, seq)), "closed": lambda: closed.append(seq),
+             "rest": lambda: rest.append(seq)}[kind]()
+        return {"stim": stim, "closed": closed, "rest_seqs": rest,
+                "rest": np.concatenate(rest) if rest else np.zeros((0, n_labels))}
+
+
+def eval_channels(feats, pool, chs, labels):
+    """Argmax accuracy (score - idle baseline) of one channel combination, same scoring as online."""
+    sc = feats.scored([pool.index(c) for c in chs], len(labels))
+    base, _ = idle_baseline(sc)
+    acc, conf = accuracy(sc["stim"], labels, base)
+    per_class = {lb: float(row[i] / row.sum()) if row.sum() else 0.0 for i, (lb, row) in enumerate(zip(labels, conf))}
+    return {"channels": list(chs), "accuracy": acc, "per_class": per_class, "sc": sc, "base": base}
+
+
+def subset_rank(e):
+    """Higher accuracy first (to 0.1 point), then fewer channels, then containing O1/O2."""
+    return (round(e["accuracy"], 3), -len(e["channels"]), any(c in PREFERRED for c in e["channels"]))
+
+
+def search_channels(rec, eps, pool, original, labels, freqs, prof, args, top_n=5):
+    """
+    Score channel combinations of `pool` with the profile's window / filter bank; the top_n
+    by accuracy (and the profile's own channels) then get a full decision-rule search.
+    A combination replaces `original` only if it is >= MIN_GAIN more accurate AND its best rule
+    ranks no lower by rule_key (no less safe) - accuracy on a few minutes of data alone overfits.
+    Returns (chosen channels, report dict).
+    """
+    window_s = float(prof["window_s"])
+    cache = {}
+    feat_pool = pool + [c for c in (original or []) if c not in pool]      # the profile's channels too
+    feats = PoolFeatures(rec, eps, [rec["ch_names"].index(c) for c in feat_pool], freqs, prof, window_s)
+
+    def ev(chs, store=True):
+        key = tuple(sorted(chs, key=feat_pool.index))
+        if key in cache:
+            return cache[key]
+        e = eval_channels(feats, feat_pool, key, labels)
+        if store:                               # the ranking holds only combinations of the pool
+            cache[key] = e
+        return e
+
+    if len(pool) <= MAX_EXHAUSTIVE_POOL:
+        method = "exhaustive"
+        for k in range(1, min(MAX_SUBSET, len(pool)) + 1):
+            for chs in itertools.combinations(pool, k):
+                ev(chs)
+    else:                                   # greedy forward selection
+        method = "greedy"
+        chosen = []
+        while len(chosen) < MAX_SUBSET:
+            best = max((ev(chosen + [c]) for c in pool if c not in chosen), key=subset_rank)
+            if chosen and subset_rank(best) <= subset_rank(ev(chosen)):
+                break
+            chosen = best["channels"]
+    ranked = sorted(cache.values(), key=subset_rank, reverse=True)
+    orig = ev(original, store=all(c in pool for c in original)) if original else None
+
+    def rule_of(e):
+        if "rule" not in e:
+            (_, r, thr, mg, v), _ = search_rule(
+                e["sc"]["stim"], labels, prof, args.max_wrong, args.max_idle_fp, e["base"], e["sc"]["closed"],
+                args.max_closed_fp, e["sc"]["rest_seqs"], args.guard_votes, args.guard_sd, args.min_votes,
+                args.min_margin, args.min_steps)
+            e["rule"], e["rule_params"] = r, (thr, mg, v)
+        return e["rule"]
+
+    top = ranked[:top_n]
+    for e in top + ([orig] if orig else []):
+        rule_of(e)
+    chosen, reason = (orig["channels"] if orig else top[0]["channels"]), "kept the profile's channels"
+    if not orig:
+        reason = "the profile's channels are unusable: best combination"
+    else:
+        for e in top:
+            # The rule must also drive every target: at chance level many combinations look a few
+            # points better by luck, and with zero steps "no less safe" would be trivially true.
+            if (e["accuracy"] >= orig["accuracy"] + MIN_GAIN - 1e-9 and rule_key(e["rule"]) >= rule_key(orig["rule"])
+                    and e["rule"]["min_class_per_min"] > 0):
+                chosen = e["channels"]
+                reason = (f"+{(e['accuracy'] - orig['accuracy']) * 100:.1f} points over the profile's channels, "
+                          f"rule no less safe")
+                break
+        else:
+            if top and top[0]["accuracy"] >= orig["accuracy"] + MIN_GAIN - 1e-9:
+                reason = ("kept the profile's channels: the more accurate combinations had a less safe rule "
+                          "or one that drives no step for some target (likely chance-level differences)")
+    if not orig and not top:
+        raise SystemExit("No usable channel combination.")
+
+    def row(e):
+        r = e.get("rule")
+        return {"channels": e["channels"], "accuracy": round(e["accuracy"], 4),
+                "per_class": {k: round(v, 4) for k, v in e["per_class"].items()},
+                "rule_tier": r["tier"] if r else None,
+                "rule_correct_per_min": round(r["correct_per_min"], 1) if r else None,
+                "rule_min_class_per_min": round(r["min_class_per_min"], 1) if r else None}
+
+    report = {"method": method, "pool": pool, "window_s": window_s, "fbcca": bool(prof["fbcca"]),
+              "n_evaluated": len(cache), "original": row(orig) if orig else None,
+              "top": [row(e) for e in top], "chosen": chosen, "reason": reason}
+    return chosen, report
+
+
 def cfg_name(cfg):
     w, fb = cfg
     return f"window {w:3.1f}s {'FBCCA' if fb else 'CCA  '}"
@@ -317,8 +514,15 @@ def main():
                    help="Lead over the runner-up: search only >= this (default 0.02)")
     p.add_argument("--min-steps", type=float, default=25.0,
                    help="Correct steps/min the weakest target should reach (default 25: >= 3 steps in a 10 s gaze after the window fills)")
+    p.add_argument("--auto-channels", action=argparse.BooleanOptionalAction, default=True,
+                   help="Search the best 1-4 channel combination (default on; --no-auto-channels keeps the "
+                        "profile's channels)")
+    p.add_argument("--channel-pool", default=None,
+                   help="Candidate channels for --auto-channels, e.g. O1,O2,Pz,Fz (default: all usable EEG "
+                        "channels except Fp1/Fp2)")
     p.add_argument("--no-save", action="store_true", help="Print only; write no report and no profile")
     args = p.parse_args()
+    t_start = time.perf_counter()
 
     path = Path(args.recording)
     rec = load_recording(path)
@@ -340,15 +544,47 @@ def main():
         print(f"  {r['channel']:>4}: std {r['std_uV']:9.1f} uV  ptp {r['ptp_uV']:10.1f} uV  {r['status']}")
     usable = [c for c in prof["channels"] if c in rec["ch_names"] and
               next(r for r in chans if r["channel"] == c)["status"] != "DEAD/RAILED"]
-    if not usable:
+    if not usable and not args.auto_channels:
         raise SystemExit(f"None of the SSVEP channels {prof['channels']} is usable - check the headset.")
     if usable != prof["channels"]:
         print(f"  -> using {usable} instead of {prof['channels']}")
         prof["channels"] = usable
-    ch_idx = [rec["ch_names"].index(c) for c in usable]
 
     eps = epochs_of(rec)
     stim_s = meta.get("stim_s", 5.0)
+
+    channel_search = None
+    if args.auto_channels:
+        pool = channel_pool(rec, chans, args.channel_pool)
+        # the profile's window if it fits the STIM trials, else the longest that does
+        w_sel = min(float(prof["window_s"]), stim_s - ONSET_SKIP_S - 0.5)
+        print(f"\n[1b] Channel search: {len(pool)} candidates {pool}, window {w_sel:g}s "
+              f"{'FBCCA' if prof['fbcca'] else 'CCA'} (the profile's), argmax accuracy of score - idle baseline")
+        if not pool:
+            if not usable:
+                raise SystemExit("No usable EEG channel - check the headset.")
+            print("  (no candidates - keeping the profile's channels)")
+        else:
+            t0 = time.perf_counter()
+            chosen, channel_search = search_channels(rec, eps, pool, usable, labels, freqs,
+                                                     {**prof, "window_s": w_sel}, args)
+            channel_search["elapsed_s"] = round(time.perf_counter() - t0, 1)
+            print(f"  {channel_search['n_evaluated']} combinations ({channel_search['method']}) "
+                  f"in {channel_search['elapsed_s']:.0f}s. Top {len(channel_search['top'])}"
+                  + " (rule = best decision rule found: tier 2 ok / 1 slow / 0 limits not met, correct steps/min):")
+            print(f"  {'#':>2}  {'channels':<18} {'acc':>6}  " + "  ".join(f"{lb:>7}" for lb in labels)
+                  + "   rule")
+            rows = [(str(i + 1), r) for i, r in enumerate(channel_search["top"])]
+            if channel_search["original"]:
+                rows.append(("now", channel_search["original"]))
+            for tag, r in rows:
+                print(f"  {tag:>3} {','.join(r['channels']):<18} {r['accuracy'] * 100:5.1f}%  "
+                      + "  ".join(f"{r['per_class'][lb] * 100:6.0f}%" for lb in labels)
+                      + f"   tier {r['rule_tier']} {r['rule_correct_per_min']:5.1f}/min")
+            print(f"  -> {chosen}: {channel_search['reason']}")
+            prof["channels"] = chosen
+            usable = chosen
+    ch_idx = [rec["ch_names"].index(c) for c in usable]
 
     # 2. window length
     idle_trials = [(s, e) for kind, lb, s, e in eps if kind == "stim" and lb == "idle"]
@@ -466,6 +702,8 @@ def main():
     if alpha_res:
         prof["alpha_threshold"] = round(alpha_res["threshold"], 4)
     report = {"recording": path.name, "subject": subject, "channels": chans,
+              "ssvep_channels": prof["channels"], "channel_search": channel_search,
+              "elapsed_s": round(time.perf_counter() - t_start, 1),
               "accuracy_by_window": {cfg_name(w): a for w, (_, a, _, _) in per_window.items()},
               "window_s": wsel[0], "fbcca": wsel[1], "baseline": baseline,
               "accuracy": acc, "target_acc": args.target_acc, "min_steps": args.min_steps,
@@ -474,6 +712,7 @@ def main():
               "confusion": conf.tolist(), "labels": labels, "per_class": per_class,
               "rule": {"threshold": thr, "margin": mg, "votes": v, **res, "met_limits": feasible},
               "alpha": alpha_res}
+    print(f"\n  SSVEP channels: {prof['channels']}   (calibration took {report['elapsed_s']:.0f}s)")
     if args.no_save:
         print("\n[INFO] --no-save: no report or profile written.")
         return

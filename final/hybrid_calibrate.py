@@ -34,6 +34,7 @@ DO_S = {"clench": 2.0, "blink2": 2.5, "blink3": 3.0}
 PROMPT = {"clench": "CLENCH your jaw once (about 0.5 s)", "blink2": "Blink TWICE", "blink3": "Blink THREE times"}
 REST_S, RELAX_S, NATURAL_S, REPS = 2.0, 20.0, 30.0, 5
 BLINK_FLOOR_UV = 50.0          # Fp1 background reaches ~45 uV (starter_car notes): never go below
+BLINK_CANDIDATES = ("Fp1", "Fp2")   # frontal channels where blinks show as positive peaks
 
 
 def build_plan(reps=REPS):
@@ -135,18 +136,85 @@ def in_trial(sample, s, e, fs, tail_s=0.6):
     return s <= sample < e + int(tail_s * fs)
 
 
-def analyse(path: Path, prof: dict):
+def blink_peaks_in(trials, pk_s, pk_h, fs):
+    """Per blink trial the k highest peaks (k = blinks asked for); returns (blink heights, other heights)."""
+    blink, other = [], []
+    for lb, s, e in trials:
+        m = np.array([in_trial(g, s, e, fs) for g in pk_s], dtype=bool) if pk_s.size else np.zeros(0, bool)
+        if lb.startswith("blink"):
+            hs = sorted(pk_h[m], reverse=True)
+            blink += hs[:int(lb[-1])]
+            other += hs[int(lb[-1]):]          # more peaks than blinks asked for
+        else:
+            other += list(pk_h[m])             # clench trials: no blink asked for
+    return blink, other
+
+
+def choose_blink_channel(data, fs, names, probe, trials, current):
+    """
+    Blink channel among Fp1 / Fp2 (dead ones skipped): the higher blink-peak / non-blink-peak
+    ratio wins, where blink peaks = the k highest peaks in each k-blink trial and non-blink
+    peaks = peaks in clench trials plus extra peaks in blink trials (90th percentile, floor =
+    the probe threshold). Within 10% the current channel is kept. Returns (channel, rows).
+    """
+    rows = []
+    for ch in BLINK_CANDIDATES:
+        if ch not in names:
+            continue
+        x = data[names.index(ch)]
+        if float(np.std(x - np.median(x))) < 0.05:
+            rows.append({"channel": ch, "status": "DEAD/RAILED"})
+            continue
+        _, _, _, peaks = replay(data, fs, names, {**probe, "blink_channel": ch})
+        pk_s = np.array([g for g, _ in peaks])
+        pk_h = np.array([h for _, h in peaks])
+        blink, other = blink_peaks_in(trials, pk_s, pk_h, fs)
+        n_asked = sum(int(lb[-1]) for lb, _, _ in trials if lb.startswith("blink"))
+        b = float(np.median(blink)) if blink else 0.0
+        o = float(max(probe["blink_uv"], np.percentile(other, 90))) if other else float(probe["blink_uv"])
+        rows.append({"channel": ch, "status": "ok", "blink_peaks": len(blink), "blinks_asked": n_asked,
+                     "blink_median_uv": round(b, 1), "nonblink_p90_uv": round(o, 1), "ratio": round(b / o, 2)})
+    ok = [r for r in rows if r["status"] == "ok" and r["blink_peaks"]]
+    if not ok:
+        return current, rows
+    best = max(ok, key=lambda r: r["ratio"])
+    cur = next((r for r in ok if r["channel"] == current), None)
+    if cur and best["ratio"] < 1.1 * cur["ratio"]:
+        best = cur
+    return best["channel"], rows
+
+
+def analyse(path: Path, prof: dict, auto_blink=True):
     rec = load_recording(path)
     fs, data, names = rec["fs"], rec["data"].astype(np.float64), rec["ch_names"]
     eps = epochs_of(rec)
     trials = [(lb, s, e) for kind, lb, s, e in eps if kind == "do"]
     quiet = [(kind, s, e) for kind, lb, s, e in eps if kind in ("relax", "natural", "rest")]
     hp0 = dict(prof["hybrid"])
+    probe = {**hp0, "clench_uv": 1e9, "blink_uv": 30.0, "blink_guard_level": 1e9}
+
+    # 0. blink channel: Fp1 or Fp2, whichever separates blinks from everything else better
+    blink_rows = []
+    if auto_blink:
+        chosen, blink_rows = choose_blink_channel(data, fs, names, probe, trials, hp0["blink_channel"])
+        print("\n[0] Blink channel (k highest peaks per k-blink trial vs other peaks, low-passed)")
+        for r in blink_rows:
+            if r["status"] != "ok":
+                print(f"  {r['channel']:>4}: {r['status']}")
+            else:
+                print(f"  {r['channel']:>4}: {r['blink_peaks']}/{r['blinks_asked']} blink peaks, median "
+                      f"{r['blink_median_uv']:.0f} uV; non-blink peaks 90% {r['nonblink_p90_uv']:.0f} uV "
+                      f"-> ratio {r['ratio']:.2f}")
+        if chosen != hp0["blink_channel"]:
+            print(f"  -> {chosen} (was {hp0['blink_channel']})")
+        else:
+            print(f"  -> {chosen}")
+        hp0["blink_channel"] = chosen
     if hp0["blink_channel"] not in names:
         raise SystemExit(f"Blink channel {hp0['blink_channel']} not in the recording {names}")
 
     # 1. probe: EMG level everywhere, every blink-like peak (low threshold, no EMG guard)
-    probe = {**hp0, "clench_uv": 1e9, "blink_uv": 30.0, "blink_guard_level": 1e9}
+    probe["blink_channel"] = hp0["blink_channel"]
     _, ends, envs, peaks = replay(data, fs, names, probe)
     pk_s = np.array([g for g, _ in peaks])
     pk_h = np.array([h for _, h in peaks])
@@ -216,7 +284,8 @@ def analyse(path: Path, prof: dict):
         and not false and res["clench"]["hit"] == res["clench"]["trials"]
     print("  [OK] Usable." if ok else "  [WARN] Not reliable yet: redo the recording (clench firmer, blink clearly), "
                                       "or check Fp1 contact.")
-    return hp, {"recording": path.name, "noise_uv": noise_hi, "clench_levels": clench_lv, "blink_heights": heights,
+    return hp, {"recording": path.name, "blink_channel_search": blink_rows,
+                "noise_uv": noise_hi, "clench_levels": clench_lv, "blink_heights": heights,
                 "combo_gaps": gaps, "hybrid": hp, "check": res, "ok": ok}
 
 
@@ -230,6 +299,8 @@ def main():
     p.add_argument("--mock-eeg", action="store_true")
     p.add_argument("--windowed", action="store_true")
     p.add_argument("--autostart", action="store_true")
+    p.add_argument("--auto-blink-channel", action=argparse.BooleanOptionalAction, default=True,
+                   help="Pick Fp1 or Fp2 for blinks, whichever separates them better (default on)")
     p.add_argument("--no-save", action="store_true", help="Print only; write no report and no profile")
     args = p.parse_args()
 
@@ -237,7 +308,7 @@ def main():
     if not path:
         raise SystemExit("Nothing recorded.")
     prof = load_profile(args.profile or args.subject)
-    hp, report = analyse(path, prof)
+    hp, report = analyse(path, prof, args.auto_blink_channel)
     if args.no_save:
         print("\n[INFO] --no-save: nothing written.")
         return
