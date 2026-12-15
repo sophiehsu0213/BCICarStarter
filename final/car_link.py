@@ -213,6 +213,15 @@ class CarLink:
         self.failed_rounds = 0                       # consecutive failed rounds (reset by a bt_reset)
         self.bt_resets: List[Tuple[float, bool, str]] = []
         self.bt_reset_done = False                   # this outage
+        # opens that timed out but whose serial.Serial() is still running (task 19): dev -> state.
+        # A late success is closed at once by the helper thread, so this program never keeps a port it
+        # does not use; while one is pending the same port is not opened again.
+        self._pending: dict = {}
+        self._pending_lock = threading.Lock()
+        self.serial_factory = serial.Serial          # tests replace it with a fake
+        self.perm_errors = 0                         # consecutive PermissionError opens (port held elsewhere)
+        self.stuck_reset_done = False                # bt_reset already done for a stuck port in this outage
+        self.late_closed = 0
         self.manual_needed = False                   # bt_reset did not help: ask for a manual reconnect
         self.last_error = ""
         self.mock_bt_reset_ok = True                 # mock: the simulated bt_reset brings the link back
@@ -230,6 +239,7 @@ class CarLink:
         self.log_path = log_path
         self.mock_echo = mock_echo
         self.mock_stop_reply_ok = True
+        self.mock_open_error: Optional[str] = None  # mock: the error of a failing reopen (e.g. PermissionError)
         self.stop_reply_t: Optional[float] = None   # echo of the STOP sent after the last reconnect
         self.resume_hint: Optional[Callable[[], str]] = None   # program: text for the green banner
         if mock:
@@ -266,21 +276,69 @@ class CarLink:
     # ------------------------------------------------------------- connect
     def _open_port(self, dev: str):
         """serial.Serial(dev) in a helper thread, given up after open_timeout_s (a Bluetooth COM port
-        blocks in open() while Windows builds the RFCOMM link). Returns (ser or None, error text)."""
-        box = {}
+        blocks in open() while Windows builds the RFCOMM link). Returns (ser or None, error text).
+        A timed-out open is remembered (12/15: it used to finish later unowned, so this program held
+        the port and every later open got PermissionError): while it is still running the same port is
+        not opened again (error "open_pending"); if it succeeded, the next open of that port takes the
+        port over (late_open_adopted); a late port nobody takes over is closed when another port
+        connects and at close()."""
+        with self._pending_lock:
+            st_ = self._pending.get(dev)
+            if st_ is not None and st_["thread"].is_alive():
+                waited = time.time() - st_["t0"]
+                self._event("open_pending", f"{dev}: an earlier open is still running ({waited:.0f} s)")
+                return None, f"open_pending: earlier open still running ({waited:.0f} s)"
+            self._pending.pop(dev, None)
+        if st_ is not None and st_["box"].get("ser") is not None:
+            self._event("late_open_adopted", f"{dev}: the timed-out open succeeded later - using it")
+            return st_["box"]["ser"], ""
+        box = {"abandoned": False}
 
         def work():
             try:
-                box["ser"] = serial.Serial(dev, self.baudrate, timeout=0.6, write_timeout=0.6)
+                ser = self.serial_factory(dev, self.baudrate, timeout=0.6, write_timeout=0.6)
             except Exception as e:
                 box["err"] = f"{type(e).__name__}: {e}"
+                return
+            box["ser"] = ser
+            if box["abandoned"]:
+                self._event("late_open", f"{dev}: the timed-out open succeeded after "
+                                         f"{time.time() - t0:.1f} s - kept for the next try")
 
         th = threading.Thread(target=work, daemon=True)
+        t0 = time.time()
         th.start()
         th.join(self.open_timeout_s)
-        if th.is_alive():
-            return None, f"open timed out after {self.open_timeout_s:g} s"
+        with self._pending_lock:
+            if th.is_alive():
+                box["abandoned"] = True
+                self._pending[dev] = {"thread": th, "t0": t0, "box": box}
+                return None, f"open timed out after {self.open_timeout_s:g} s"
         return box.get("ser"), box.get("err", "")
+
+    def _release_pending(self, keep: Optional[str] = None):
+        """Close ports opened late that nobody took over (except `keep`)."""
+        with self._pending_lock:
+            done = [(d, s) for d, s in self._pending.items() if d != keep and s["box"].get("ser") is not None]
+            for d, _ in done:
+                self._pending.pop(d, None)
+        for d, s in done:
+            try:
+                s["box"]["ser"].close()
+            except Exception:
+                pass
+            self.late_closed += 1
+            self._event("late_open_closed", f"{d}: closed the late-opened port (not used)")
+
+    def pending_opens(self) -> List[str]:
+        """Ports whose timed-out open is still running (a Bluetooth driver call that has not returned)."""
+        with self._pending_lock:
+            return [d for d, s in self._pending.items() if s["thread"].is_alive()]
+
+    def _note_open_result(self, err: str):
+        """Count consecutive PermissionError opens: the port is held (by a stuck open of this or another
+        program); two in a row -> the loop resets Bluetooth (once per outage)."""
+        self.perm_errors = self.perm_errors + 1 if "PermissionError" in (err or "") else 0
 
     def _open(self, dev: str, need_echo: bool) -> bool:
         """Open `dev` and probe it with '0' (probe_tries times). Keeps it if it echoes (or opens, when
@@ -288,6 +346,7 @@ class CarLink:
         self._event("reopen_try" if self.ever_connected else "open_try", dev)
         t0 = time.time()
         ser, err = self._open_port(dev)
+        self._note_open_result(err if ser is None else "")
         if ser is None:
             self.last_error = f"{dev}: {err}"
             self._event("reopen_fail" if self.ever_connected else "open_fail", f"{dev}: {err}")
@@ -313,6 +372,7 @@ class CarLink:
             except Exception:
                 pass
             return False
+        self._release_pending(keep=dev)
         ser.timeout, ser.write_timeout = 0, 0.5       # non-blocking reads in the watchdog loop
         with self.io:
             self.ser, self.port = ser, dev
@@ -385,7 +445,8 @@ class CarLink:
         if self.mock:
             self._event("reopen_try", "MOCK")
             if time.time() < self.mock_down_until:
-                self.last_error = "mock: link still down"
+                self.last_error = "mock: link still down" + (f" ({self.mock_open_error})" if self.mock_open_error else "")
+                self._note_open_result(self.mock_open_error or "")
                 self._event("reopen_fail", self.last_error)
                 return False
             with self.io:                             # mock_stop_reply_ok False: back, but the car stays silent
@@ -509,7 +570,7 @@ class CarLink:
             self.connected = False
             self.lost_t, self.lost_reason = time.time(), reason
             self.attempts = self.failed_rounds = 0
-            self.bt_reset_done = self.manual_needed = False
+            self.bt_reset_done = self.manual_needed = self.stuck_reset_done = False
             self.pending_since = None
             ser, self.ser = self.ser, None
         if ser is not None:
@@ -553,6 +614,13 @@ class CarLink:
                     self._reconnecting = True
                     self.attempts += 1
                     ok = self._reconnect()
+                    if not ok and self.perm_errors >= 2 and self.bt_reset_mode == "auto" \
+                            and not self.stuck_reset_done:    # port held (a stuck open): reset Bluetooth now
+                        self.stuck_reset_done = True
+                        self._event("port_stuck", f"{self.perm_errors} PermissionError opens in a row")
+                        self.perm_errors = 0
+                        if self._bt_reset():
+                            ok = self._reconnect()
                     if not ok:
                         self.failed_rounds += 1
                         if self.failed_rounds >= self.bt_reset_after:
@@ -642,6 +710,17 @@ class CarLink:
                 ser.close()
             except Exception:
                 pass
+        self._release_pending()
+        stuck = self.pending_opens()
+        if stuck:                                     # a driver call that never returned: the process could
+            self._event("stuck_open", ", ".join(stuck))   # not be killed (12/15) until Bluetooth was reset
+            self._say(f"藍牙卡住（{', '.join(stuck)} 開啟未結束），程式會自動關開藍牙  "
+                      "(BLUETOOTH STUCK - RESETTING IT)", red=True)
+            if not self.mock and self.bt_reset_mode == "auto":
+                ok, detail = bt_radio_cycle()
+                self._event("bt_reset", f"{'ok' if ok else 'FAILED'} at exit: {detail}")
+                self._say(f"[CAR] Bluetooth reset at exit: {'ok' if ok else 'FAILED - turn Bluetooth off/on in '
+                          'Windows settings'} ({detail})", red=not ok)
         self._event("closed", "stop confirmed" if confirmed else "STOP NOT CONFIRMED")
         if not confirmed:
             self._say("STOP 未確認：請關車子電源  (STOP NOT CONFIRMED - TURN THE CAR OFF)", red=True)

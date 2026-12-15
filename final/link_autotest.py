@@ -32,6 +32,12 @@ Checks (exit code 0 only if all pass):
  14 --no-auto-rearm     : ARMED when lost -> stays DISARMED
  15 no STOP echo        : the link opens but the STOP is not echoed -> not "reconnected", no
                          re-arm; once the echo comes back -> re-armed
+ 16 late open (12/15)   : an open that times out but succeeds later is taken over by the next try
+                         (not left holding the port); while it runs the port is not opened again
+                         (open_pending); a late port nobody takes over is closed
+ 17 open never returns  : one helper thread only, every retry is open_pending, close() reports it
+                         (real car: resets Bluetooth so the process can end)
+ 18 PermissionError x2  : the port is held -> Bluetooth reset at once (not after 3 rounds) -> back
 """
 
 import argparse
@@ -329,6 +335,89 @@ def rearm_checks(prof, check):
           and "NO REPLY" in det, f"auto_rearm / stop_reply rows: {det}")
 
 
+class FakeSerial:
+    """serial.Serial stand-in for scenarios 16-17: open takes delay_s (None = never returns)."""
+    calls = 0
+
+    def __init__(self, delay_s, gate=None):
+        self.delay_s, self.gate, self.closed = delay_s, gate, False
+
+    @classmethod
+    def factory(cls, delay_s, gate=None, made=None):
+        def make(dev, *a, **k):
+            cls.calls += 1
+            if delay_s is None:
+                gate.wait()
+                raise OSError("released by the test")
+            time.sleep(delay_s)
+            s = cls(delay_s)
+            if made is not None:
+                made.append(s)
+            return s
+        return make
+
+    def close(self):
+        self.closed = True
+
+
+def open_checks(check):
+    """Scenarios 16-18 (task 19): a Bluetooth open that outlives its timeout."""
+    import threading as _th
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    log = LOG_DIR / f"carlink_autotest16_{stamp}.csv"
+    car = CarLink(mock=True, verbose=False, log_path=log, open_timeout_s=0.3)
+    try:
+        # 16 late success -> adopted
+        made = []
+        car.serial_factory = FakeSerial.factory(0.6, made=made)
+        s1, e1 = car._open_port("COM7")
+        s2, e2 = car._open_port("COM7")
+        time.sleep(0.5)
+        s3, e3 = car._open_port("COM7")
+        check("16 late open adopted", s1 is None and "timed out" in e1 and s2 is None and "open_pending" in e2
+              and s3 is not None and s3 is made[0] and not s3.closed and len(made) == 1,
+              f"1st: {e1}; 2nd: {e2.split(':')[0]}; after 0.8 s: took over the late port (closed={s3.closed})")
+        # 16 late success nobody takes over -> closed
+        made2 = []
+        car.serial_factory = FakeSerial.factory(0.6, made=made2)
+        car._open_port("COM8")
+        time.sleep(0.5)
+        car._release_pending()
+        check("16 unused late port closed", len(made2) == 1 and made2[0].closed and car.late_closed == 1,
+              f"late COM8 closed={made2[0].closed if made2 else None}")
+        # 17 never returns
+        gate = _th.Event()
+        FakeSerial.calls = 0
+        car.serial_factory = FakeSerial.factory(None, gate)
+        errs = [car._open_port("COM9")[1] for _ in range(3)]
+        stuck = car.pending_opens()
+        check("17 one stuck open", FakeSerial.calls == 1 and "timed out" in errs[0]
+              and all("open_pending" in e for e in errs[1:]) and stuck == ["COM9"],
+              f"helper threads {FakeSerial.calls}, retries {[e.split(':')[0] for e in errs[1:]]}, pending {stuck}")
+    finally:
+        car.close()
+        gate.set()
+    import csv
+    with open(log, encoding="utf-8") as fh:
+        ev = [r["event"] for r in csv.DictReader(fh)]
+    check("17 close() reports it", "stuck_open" in ev and "late_open" in ev and "late_open_adopted" in ev
+          and "late_open_closed" in ev, f"events {sorted(set(ev) - {'status'})}")
+
+    # 18 PermissionError twice -> bt_reset now
+    car = CarLink(mock=True, heartbeat_s=0.2, timeout_s=0.6, reconnect_s=0.2, reopen_delay_s=0.2,
+                  bt_reset_after=10, verbose=False)
+    try:
+        time.sleep(0.3)
+        car.mock_open_error = "SerialException: PermissionError(13, 'Access denied')"
+        t_fail = time.time()
+        car.mock_fail("silent", down_s=60.0)
+        dt = wait_for(lambda: (car.reconnected_t or 0) > t_fail, 5.0)
+        check("18 PermissionError -> bt_reset", dt >= 0 and len(car.bt_resets) == 1 and car.attempts <= 3,
+              f"back after {dt:.1f} s, {car.attempts} rounds (bt_reset_after 10), bt_resets {len(car.bt_resets)}")
+    finally:
+        car.close()
+
+
 def main():
     p = argparse.ArgumentParser(description="Car-link watchdog test (mock car)")
     p.add_argument("--profile", default="mockhybrid")
@@ -400,7 +489,7 @@ def main():
         check("4 three STOPs", first == ["0", "0", "0"], f"first sent {first}")
         check("4 green banner", lvl == "info", f"status={lvl}")
         shot("info")
-        check("4 still disarmed", not ctrl.armed and ctrl.car_event.startswith("reconnected"),
+        check("4 not armed in hold", not ctrl.armed and ctrl.car_event.startswith("reconnected"),
               f"armed={ctrl.armed} car_event={ctrl.car_event!r}")
 
         # 5 write error during a step
@@ -428,6 +517,7 @@ def main():
     speed_checks(prof, check)
     reconnect_checks(prof, check)
     rearm_checks(prof, check)
+    open_checks(check)
 
     if args.screenshot and shots:
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
