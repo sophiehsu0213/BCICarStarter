@@ -368,6 +368,7 @@ def step_drive(args, ctx) -> bool:
         else:
             code = run_module(module, *base, "--car-name", args.car_name, "--bt-reset", args.bt_reset,
                               *(["--allow-no-echo"] if args.allow_no_echo else []),
+                              *(["--no-auto-rearm"] if args.no_auto_rearm else []),
                               *(["--port", args.port] if args.port else []))
         if code != 0:
             print(f"  [錯誤] {module} 結束碼 {code}；若是車子連不上，確認藍牙已配對、車名（--car-name）或 COM port（--port）正確。")
@@ -398,6 +399,9 @@ def main():
                    help="Allow arming although the car never answered (a lost link then cannot be detected)")
     p.add_argument("--bt-reset", choices=("auto", "off"), default="auto",
                    help="auto (default): after 3 failed reconnect rounds turn Windows Bluetooth off and on")
+    p.add_argument("--no-auto-rearm", action="store_true",
+                   help="After a reconnect stay DISARMED until SPACE (default: ARMED again 1 s after the STOP "
+                        "echo if it was ARMED when the link was lost)")
     p.add_argument("--car", choices=("ask", "sim", "real"), default="ask",
                    help="Test drive with the simulated car, the real car, or ask (default)")
     p.add_argument("--mock-eeg", action="store_true", help="Synthetic EEG (no headset)")

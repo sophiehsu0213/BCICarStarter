@@ -37,6 +37,7 @@ import numpy as np
 from scipy.signal import butter, iirnotch, sosfilt, tf2sos
 
 from starter_car import EDGE_GUARD_S, BlinkDetector   # teammate's detector, imported unchanged
+from final.car_link import AutoRearm
 from final.ssvep import Decider, SSVEPClassifier, baseline_vector
 
 CLENCH_WIN_S = 1.0      # filter input (long enough for the 60 Hz notch transient to die out)
@@ -289,6 +290,16 @@ class HybridDetector:
         self.emg_hist = collections.deque()          # (sample, env) of the last few seconds
         self.env = 0.0
         self.valid = np.ones(len(ch_names), dtype=bool)
+        self.ignore_before = -1                      # sample: clenches / blinks that began earlier are dropped
+
+    def reset_combos(self, sample: int):
+        """After a lost car link: forget the open combos; anything that began before `sample`
+        (a clench held across the reconnect, blinks) never becomes a command."""
+        self.ignore_before = sample
+        if self.ccombo is not None:
+            self.ccombo.hits, self.ccombo.chained, self.ccombo.last_full = [], False, None
+        self.combo.blinks, self.combo.chained, self.combo.last_full = [], False, None
+        self.combo.lock_until = max(self.combo.lock_until, sample)
 
     def _near_emg(self, g: int) -> bool:
         level = self.hp["blink_guard_level"] * self.clench.thr
@@ -304,6 +315,11 @@ class HybridDetector:
         if self.valid.any():
             self.env = self.clench.envelope(raw[self.valid])
             ev = self.clench.update(self.env, end)
+        if ev and self.ignore_before >= 0:
+            c = self.clench
+            start = c.active_since if c.active_since is not None else (c.last_hit[0] if c.last_hit else end)
+            if start < self.ignore_before:
+                ev = None
         if self.ccombo is not None:
             events += self.ccombo.update(ev, end, self.clench)
         elif ev:
@@ -363,6 +379,8 @@ class HybridController(threading.Thread):
         self.mock_event = ""                      # set by the UI when a mock key is pressed (logged once)
         self.car_event = ""                       # car link lost / reconnected (logged once)
         self.can_arm: Callable[[], bool] = lambda: True   # e.g. "the car link is up"
+        self.rearm = AutoRearm(True, float(self.hp.get("rearm_hold_s", 1.0)))   # .enabled = not --no-auto-rearm
+        self.dropped = 0                          # events dropped while the link was down / just back
         self.lock = threading.Lock()
         self.log_f = open(log_path, "w", newline="", encoding="utf-8")
         self.log = csv.writer(self.log_f)
@@ -371,9 +389,12 @@ class HybridController(threading.Thread):
                           ([f"adj_{lb}" for lb in self.ssvep_labels] if self.ssvep else []) +
                           ["mock_gaze", "mock_event", "car_event"])
 
-    def set_armed(self, on: bool, why: str = "") -> bool:
+    def set_armed(self, on: bool, why: str = "", auto: bool = False) -> bool:
         """Arm / disarm (SPACE, the clench-hold pause gesture, a lost car link). Disarming stops the
-        car at once and drops queued commands; arming is refused while can_arm() is False."""
+        car at once and drops queued commands; arming is refused while can_arm() is False.
+        A manual change (not auto) cancels a pending automatic re-arm."""
+        if not auto:
+            self.rearm.cancel()
         if on and not self.can_arm():
             self.last_event, self.last_event_t = "CAR OFFLINE - CANNOT ARM", time.time()
             return False
@@ -386,12 +407,29 @@ class HybridController(threading.Thread):
         return True
 
     def link_lost(self, reason: str):
-        """CarLink.on_lost callback: disarm, drop queued commands, log the time."""
-        self.set_armed(False)
+        """CarLink.on_lost callback: remember ARMED, disarm, drop queued commands, log the time."""
+        self.rearm.lost(self.armed)
+        self.set_armed(False, auto=True)
         self.car_event = f"lost: {reason}"
 
     def link_back(self, port: str):
+        """CarLink.on_reconnect callback (the STOP was echoed): clear everything counted so far;
+        re-arm rearm_hold_s later if the program was ARMED when the link was lost."""
+        self._clear_after_link()
         self.car_event = f"reconnected {port}"
+        self.rearm.back(self._auto_arm)
+
+    def _clear_after_link(self):
+        self.pending.clear()
+        self.det.reset_combos(self.src.n_total - 1)
+        if self.ssvep is not None:
+            self.decider.reset()
+
+    def _auto_arm(self) -> bool:
+        self._clear_after_link()                  # anything counted during the hold is dropped too
+        ok = self.set_armed(True, "LINK BACK -> AUTO ARMED", auto=True)
+        self.car_event = "auto_rearm" if ok else "auto_rearm refused"
+        return ok
 
     def run(self):
         period = self.hp["update_s"]
@@ -410,6 +448,13 @@ class HybridController(threading.Thread):
         return self.driver.busy or time.time() - self.driver.last_done < self.prof["refractory_s"]
 
     def act(self, event: str, sample: int) -> Tuple[str, bool]:
+        if self.rearm.blocked():                  # link down or just back: never a command, never a pause
+            self.dropped += 1
+            with self.lock:
+                self.history.append({"t": time.time(), "sample": sample, "end": self.src.n_total - 1,
+                                     "event": event + ":dropped", "label": "", "executed": False})
+            self.last_event, self.last_event_t = f"{event} ignored (car link)", time.time()
+            return "", False
         if event == "clench_hold":              # pause gesture: toggle armed, never a step
             label = "resume" if not self.armed else "pause"
             ok = self.set_armed(not self.armed, "CLENCH HOLD -> " + ("PAUSED" if label == "pause" else "ARMED"))
@@ -474,7 +519,8 @@ class HybridController(threading.Thread):
             scores, _ = self.ssvep.scores(raw[self.ssvep_idx])
             if scores is not None:
                 self.ssvep_scores = self.decider.adjust(scores)
-            if self._blocked() or not self.armed or self.det.clench.active_since is not None:
+            if self._blocked() or not self.armed or self.det.clench.active_since is not None \
+                    or self.rearm.blocked():
                 self.decider.reset()            # no turns while stepping or clenching (EMG in O1/O2)
             else:
                 dec = self.decider.update(scores)

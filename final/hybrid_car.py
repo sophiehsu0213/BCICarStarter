@@ -19,7 +19,8 @@ Mock EEG: J = clench (press 2 / 3 times quickly for a combo), H = held clench (p
           B / N / M = blink x1 / x2 / x3; mode B also A / D = look left / right, S = centre.
 Mock car: K / L = simulate a lost car link (write error / no echo).
 The car link (final/car_link.py) is watched: if it drops, the program disarms, drops queued
-commands, shows a red banner, reconnects on its own and stays DISARMED until re-armed.
+commands, shows a red banner and reconnects on its own; if it was ARMED it arms again 1 s
+after the car echoed a STOP (--no-auto-rearm: stays DISARMED until re-armed).
 """
 
 import argparse
@@ -64,6 +65,9 @@ def main():
                    help="Allow arming although the car never answered (a lost link then cannot be detected)")
     p.add_argument("--bt-reset", choices=("auto", "off"), default="auto",
                    help="auto (default): after 3 failed reconnect rounds turn Windows Bluetooth off and on")
+    p.add_argument("--no-auto-rearm", action="store_true",
+                   help="After a reconnect stay DISARMED until SPACE (default: ARMED again 1 s after the STOP "
+                        "echo if it was ARMED when the link was lost)")
     p.add_argument("--turns-by", choices=("clench", "blink"), default=None,
                    help="Override the profile's hybrid.turns_by (clench combos or blink combos turn)")
     p.add_argument("--stream", default=None)
@@ -101,6 +105,11 @@ def main():
     ctrl.car_event = car.setup_note                      # first log row: turning-speed commands sent
     car.on_lost.append(ctrl.link_lost)
     car.on_reconnect.append(ctrl.link_back)
+    ctrl.rearm.enabled = not args.no_auto_rearm
+    ctrl.rearm.log = car.log_event
+    car.resume_hint = ctrl.rearm.hint
+    print(f"[INFO] After a reconnect: " + (f"ARMED again {ctrl.rearm.hold_s:g} s after the STOP echo "
+          "(if it was ARMED)" if ctrl.rearm.enabled else "stays DISARMED until SPACE (--no-auto-rearm)"))
     ctrl.start()
     hold_s = float(hp.get("pause_hold_s") or 0.0)
 

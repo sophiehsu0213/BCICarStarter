@@ -16,7 +16,8 @@ Keys:
                                    S = look at the centre, C = toggle eyes closed
   Mock car only:  R = reset the simulated car, K / L = simulate a lost car link
 The car link (final/car_link.py) is watched: if it drops, the program disarms, shows a
-red banner, reconnects on its own and stays DISARMED until SPACE.
+red banner and reconnects on its own; if it was ARMED it arms again 1 s after the car echoed a STOP
+(--no-auto-rearm: stays DISARMED until SPACE).
 """
 
 import argparse
@@ -32,7 +33,7 @@ import pygame
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # allow `python final/ssvep_car.py`
 
 from final.car_driver import SimCar, StepDriver  # noqa: E402
-from final.car_link import CarLink, speed_kwargs  # noqa: E402
+from final.car_link import AutoRearm, CarLink, speed_kwargs  # noqa: E402
 from final.config import CAR_NAME, LOG_DIR, load_profile, ordered_freqs, turn_settings  # noqa: E402
 from final.eeg_source import EEGSource  # noqa: E402
 from final.ssvep import Decider, SSVEPClassifier, baseline_vector  # noqa: E402
@@ -59,6 +60,7 @@ class Controller(threading.Thread):
         self.mock_event = ""                           # set by the UI when a mock key is pressed (logged once)
         self.car_event = ""                            # car link lost / reconnected (logged once)
         self.can_arm = lambda: True                    # e.g. "the car link is up"
+        self.rearm = AutoRearm(True, float(prof.get("rearm_hold_s", 1.0)))   # .enabled = not --no-auto-rearm
         self.log_f = open(log_path, "w", newline="", encoding="utf-8")
         self.log = csv.writer(self.log_f)
         # score_* = raw classifier scores; adj_* = score - idle baseline (input of the decision rule)
@@ -66,8 +68,11 @@ class Controller(threading.Thread):
                           ["valid_ch", "candidate", "votes", "decision", "armed", "executed"] +
                           [f"adj_{lb}" for lb in self.labels] + ["mock_gaze", "mock_event", "car_event"])
 
-    def set_armed(self, on: bool) -> bool:
-        """Arm / disarm; disarming stops the car at once; arming is refused while can_arm() is False."""
+    def set_armed(self, on: bool, auto: bool = False) -> bool:
+        """Arm / disarm; disarming stops the car at once; arming is refused while can_arm() is False.
+        A manual change (not auto) cancels a pending automatic re-arm."""
+        if not auto:
+            self.rearm.cancel()
         if on and not self.can_arm():
             self.last_decision, self.last_decision_t = "car offline", time.time()
             return False
@@ -78,12 +83,23 @@ class Controller(threading.Thread):
         return True
 
     def link_lost(self, reason: str):
-        """CarLink.on_lost callback: disarm and log the time."""
-        self.set_armed(False)
+        """CarLink.on_lost callback: remember ARMED, disarm and log the time."""
+        self.rearm.lost(self.armed)
+        self.set_armed(False, auto=True)
         self.car_event = f"lost: {reason}"
 
     def link_back(self, port: str):
+        """CarLink.on_reconnect callback (STOP echoed): drop the votes; re-arm rearm_hold_s later if
+        the program was ARMED when the link was lost."""
+        self.decider.reset()
         self.car_event = f"reconnected {port}"
+        self.rearm.back(self._auto_arm)
+
+    def _auto_arm(self) -> bool:
+        self.decider.reset()
+        ok = self.set_armed(True, auto=True)
+        self.car_event = "auto_rearm" if ok else "auto_rearm refused"
+        return ok
 
     def run(self):
         period = self.prof["update_s"]
@@ -101,7 +117,7 @@ class Controller(threading.Thread):
         if scores is not None:
             self.scores = self.decider.adjust(scores)
         in_refractory = time.time() - self.driver.last_done < self.prof["refractory_s"]
-        if self.driver.busy or in_refractory or not self.armed:
+        if self.driver.busy or in_refractory or not self.armed or self.rearm.blocked():
             self.decider.reset()
             decision = None
         else:
@@ -144,6 +160,9 @@ def main():
                    help="Allow arming although the car never answered (a lost link then cannot be detected)")
     p.add_argument("--bt-reset", choices=("auto", "off"), default="auto",
                    help="auto (default): after 3 failed reconnect rounds turn Windows Bluetooth off and on")
+    p.add_argument("--no-auto-rearm", action="store_true",
+                   help="After a reconnect stay DISARMED until SPACE (default: ARMED again 1 s after the STOP "
+                        "echo if it was ARMED when the link was lost)")
     p.add_argument("--stream", default=None, help="LSL stream name keyword, e.g. Cygnus")
     p.add_argument("--mock-eeg", action="store_true", help="Synthetic EEG (gaze simulated with A/W/D/S keys)")
     p.add_argument("--mock-car", action="store_true", help="No car: drive the on-screen simulated car")
@@ -176,6 +195,11 @@ def main():
     ctrl.car_event = car.setup_note                      # first log row: turning-speed commands sent
     car.on_lost.append(ctrl.link_lost)
     car.on_reconnect.append(ctrl.link_back)
+    ctrl.rearm.enabled = not args.no_auto_rearm
+    ctrl.rearm.log = car.log_event
+    car.resume_hint = ctrl.rearm.hint
+    print(f"[INFO] After a reconnect: " + (f"ARMED again {ctrl.rearm.hold_s:g} s after the STOP echo "
+          "(if it was ARMED)" if ctrl.rearm.enabled else "stays DISARMED until SPACE (--no-auto-rearm)"))
     ctrl.start()
 
     screen = st.open_window(args.windowed, "SSVEP BCI Car")

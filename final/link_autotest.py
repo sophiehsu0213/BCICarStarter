@@ -25,6 +25,13 @@ Checks (exit code 0 only if all pass):
                          with allow_no_echo usable, status 'warn'
  11 link log            : carlink CSV has connect / lost / reopen_try / reopen_fail / bt_reset /
                          manual_needed / reconnected / status rows
+ 12 auto re-arm         : ARMED when lost -> after the reconnect ARMED again only after the STOP echo
+                         + rearm_hold_s; no move command within rearm_hold_s; clenches during the
+                         outage / the hold and a queued command are never executed
+ 13 stays as it was     : DISARMED (SPACE) or PAUSED (clench hold) when lost -> still so after
+ 14 --no-auto-rearm     : ARMED when lost -> stays DISARMED
+ 15 no STOP echo        : the link opens but the STOP is not echoed -> not "reconnected", no
+                         re-arm; once the echo comes back -> re-armed
 """
 
 import argparse
@@ -221,6 +228,107 @@ def reconnect_checks(prof, check):
           f"missing 8:{sorted(miss8)} 9:{sorted(miss9)}  ({log8.name})")
 
 
+def rearm_checks(prof, check):
+    """Scenarios 12-15 (task 17): automatic re-arm after a reconnect."""
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    log12 = LOG_DIR / f"carlink_autotest12_{stamp}.csv"
+    car = CarLink(mock=True, heartbeat_s=0.2, timeout_s=0.6, reconnect_s=0.2, reopen_delay_s=0.2,
+                  verbose=False, log_path=log12)
+    drv = StepDriver(car, prof["step_s"], prof["settle_s"])
+    ctrl = HybridController(FakeSource(), prof, drv, LOG_DIR / f"link_autotest_rearm_{stamp}.csv")
+    ctrl.can_arm = lambda: car.usable
+    car.on_lost.append(ctrl.link_lost)
+    car.on_reconnect.append(ctrl.link_back)
+    ctrl.rearm.log = car.log_event
+    car.resume_hint = ctrl.rearm.hint
+    hold = ctrl.rearm.hold_s
+    moves = lambda a, b: [c for t, c in car.tx_log if a <= t <= b and c not in ("0", "7", "8")]  # noqa: E731
+
+    def outage(down_s=0.8, during=None):
+        """Lose the link, optionally call during() while it is down; return when re-arm is decided."""
+        t_fail = time.time()
+        car.mock_fail("silent", down_s=down_s)
+        wait_for(lambda: not car.connected, 2.0)
+        if during:
+            during()
+        wait_for(lambda: (car.reconnected_t or 0) > t_fail, 5.0)
+        return t_fail
+
+    try:
+        time.sleep(0.4)
+        # 12 ARMED -> lost -> re-armed after STOP echo + hold, nothing driven meanwhile
+        check("12 arm", ctrl.set_armed(True))
+        ctrl.pending.append(("clench", "forward", 0, time.time()))         # queued before the loss
+        drop0 = ctrl.dropped
+        outage(during=lambda: [ctrl.act(e, 0) for e in ("clench", "clench2", "clench_hold")])
+        t_back = car.reconnected_t
+        lvl, txt = car.status()
+        armed_early = ctrl.armed
+        hint_ok = "自動繼續" in txt
+        time.sleep(0.3)
+        lab_hold, _ = ctrl.act("clench3", 0)                                  # inside the hold: dropped
+        dt = wait_for(lambda: ctrl.armed, hold + 1.0)
+        t_arm = ctrl.rearm.rearmed_t or 0
+        check("12 re-armed", dt >= 0 and not armed_early and car.stop_reply_t is not None
+              and car.stop_reply_t <= t_back <= t_arm and t_arm - t_back >= hold - 0.05,
+              f"STOP echo -> reconnected +{(t_back - car.stop_reply_t) * 1000:.0f} ms -> ARMED "
+              f"+{t_arm - t_back:.2f} s (hold {hold:g} s)")
+        check("12 banner text", lvl == "info" and hint_ok, txt)
+        time.sleep(0.4)
+        mv = moves(t_back, time.time())
+        check("12 nothing driven", not mv and lab_hold == "" and not ctrl.pending
+              and ctrl.dropped - drop0 == 4,
+              f"move cmds after the reconnect {mv}, dropped {ctrl.dropped - drop0} events (3 in outage + 1 in hold)")
+        ok_lab, ok_ex = ctrl.act("clench", 0)
+        time.sleep(0.05)
+        check("12 drives after", ok_lab == "forward" and ok_ex, f"clench after re-arm -> {ok_lab} executed={ok_ex}")
+        while drv.busy:
+            time.sleep(0.02)
+
+        # 13 DISARMED / PAUSED stay so
+        ctrl.set_armed(False)                                                   # SPACE
+        outage()
+        time.sleep(hold + 0.4)
+        check("13 DISARMED stays", not ctrl.armed, f"armed={ctrl.armed}")
+        ctrl.set_armed(True)
+        lab, _ = ctrl.act("clench_hold", 0)                                    # pause gesture
+        paused = lab == "pause" and not ctrl.armed
+        outage()
+        time.sleep(hold + 0.4)
+        check("13 PAUSED stays", paused and not ctrl.armed, f"pause gesture -> {lab}, armed after={ctrl.armed}")
+
+        # 14 --no-auto-rearm
+        ctrl.rearm.enabled = False
+        ctrl.set_armed(True)
+        outage()
+        time.sleep(hold + 0.4)
+        lvl, txt = car.status()
+        check("14 --no-auto-rearm", not ctrl.armed and "SPACE" in txt, f"armed={ctrl.armed}; {txt}")
+        ctrl.rearm.enabled = True
+
+        # 15 STOP not echoed after the reopen -> not reconnected, no re-arm
+        ctrl.set_armed(True)
+        car.mock_stop_reply_ok = False
+        t_fail = time.time()
+        n_back = ctrl.rearm.count
+        car.mock_fail("silent", down_s=0.5)
+        time.sleep(2.5)
+        no_back = (car.reconnected_t or 0) < t_fail and not ctrl.armed and ctrl.rearm.count == n_back
+        car.mock_stop_reply_ok = True
+        dt = wait_for(lambda: ctrl.armed, 4.0)
+        check("15 no STOP echo", no_back and dt >= 0,
+              f"no reconnect / re-arm while the STOP is not echoed; re-armed {dt:.1f} s after the echo returned")
+    finally:
+        ctrl.close()
+        car.close()
+    import csv
+    with open(log12, encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    det = [r["detail"] for r in rows if r["event"] in ("auto_rearm", "stop_reply")]
+    check("12-15 link log", any(d == "ARMED" for d in det) and any(d.startswith("no:") for d in det)
+          and "NO REPLY" in det, f"auto_rearm / stop_reply rows: {det}")
+
+
 def main():
     p = argparse.ArgumentParser(description="Car-link watchdog test (mock car)")
     p.add_argument("--profile", default="mockhybrid")
@@ -319,6 +427,7 @@ def main():
 
     speed_checks(prof, check)
     reconnect_checks(prof, check)
+    rearm_checks(prof, check)
 
     if args.screenshot and shots:
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")

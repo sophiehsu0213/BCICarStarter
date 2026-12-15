@@ -23,7 +23,10 @@ py -m final.hybrid_car --profile mockhybrid --mock-eeg --sim     # 真車＋模�
 畫面右上角一直顯示「**車子最後回應 x.x 秒前**」（灰＝正常、黃＝超過 1 秒、紅＝斷線，紅時每 2 秒嗶一聲）。
 斷線後程式會：停住（DISARMED）→ 等 1 秒 → 每 2 秒重連一輪 → **連續 3 輪失敗自動把 Windows 藍牙關掉再開**（約 1–3 秒）→
 還是不行就出現**紅色大框「請到 Windows 藍牙設定重新連線 CECNL1」**：到「設定 → 藍牙與裝置」按車子的「連線」，
-**程式會自己接上，不用重開**。接回後綠條「已重新連線」，按 SPACE 才會再動。
+**程式會自己接上，不用重開**。
+**接回後（12/15 起）**：程式先送 STOP、等車子回應（確定車輪停住）→ 綠條「已重新連線，1 秒後自動繼續」→ 1 秒後**自動回到 ARMED**，不用按 SPACE。
+斷線前是 DISARMED（還沒按 SPACE）或 PAUSED（咬住暫停）就維持原狀。斷線期間和接回後 1 秒內的咬牙**全部不算**（排隊的指令也清掉）；
+看到綠條後再咬下一個指令。想改回「接回後要按 SPACE」：加 `--no-auto-rearm`（`lab_day` 也可以）。
 
 | 演練 | 做法 | 記錄（偵測秒數／自己接回？幾秒／要手動？） |
 |---|---|---|
@@ -31,8 +34,9 @@ py -m final.hybrid_car --profile mockhybrid --mock-eeg --sim     # 真車＋模�
 | (b) 車子拿出藍牙範圍再拿回 | 拿到走廊（約 10 m 外）10 秒再拿回 | |
 | (c) Windows 斷開 | 設定 → 藍牙與裝置 → 車子「中斷連線」，等 10 秒；沒接回再按「連線」 | |
 | (d) 行駛中拔車子電源 | SPACE 啟動、按 J（模擬咬一下）讓車走一步 → 拔電源 → 插回 | |
+| (e) 自動繼續 | (a) 時先按 SPACE（ARMED）再關電：接回後約 1 秒自動 ARMED、車不會自己動；再做一次不按 SPACE（DISARMED）：接回後維持 DISARMED | |
 
-- 每項做完把畫面上的秒數記在表上；**`final\logs\carlink_<名字>_<時間>.csv` 是逐秒連線紀錄（lost / reopen_try / reopen_fail / bt_reset / manual_needed / reconnected），一起備份**。
+- 每項做完把畫面上的秒數記在表上；**`final\logs\carlink_<名字>_<時間>.csv` 是逐秒連線紀錄（lost / reopen_try / reopen_fail / bt_reset / manual_needed / stop_reply / reconnected / auto_rearm），一起備份**。
 - 黃條「車子沒有回應：無法偵測斷線，不能啟動」：連到的 COM 不是車或車沒回應，程式**不讓你啟動**（斷線時偵測不到）。
   確定是車、只是車子不回應時才加 `--allow-no-echo`（可以啟動，但斷線不會被發現 → 失控只能關車電源）。
 - 不想讓程式動 Windows 藍牙：加 `--bt-reset off`（3 輪失敗直接出現手動提示）。`lab_day` 也接受這兩個參數。
@@ -99,7 +103,7 @@ py -m final.step_test --profile <名字>          # 文字介面：輸入後按 
 | 找不到 stream | Cygnus 有沒有按開始串流？同網路？防火牆？`py manual_test.py --list-streams`；有多個時加 `--stream Cygnus` |
 | 通道「壞」 | 補膠、壓緊、檢查參考電極；咬牙只要任 2 個好通道 |
 | 車不動 | 畫面要顯示 ARMED；黃條「車子沒有回應」＝連到的不是車或車沒開；COM 錯 → `--port COM?`（`--list-ports` 查）；車子電池 |
-| 紅條「車子斷線」 | 程式已自動停止（DISARMED）並重連（3 輪失敗會自動關開 Windows 藍牙）；車若還在跑 → **直接關車子電源**。綠條「已重新連線」後按 SPACE 繼續 |
+| 紅條「車子斷線」 | 程式已自動停止（DISARMED）並重連（3 輪失敗會自動關開 Windows 藍牙）；車若還在跑 → **直接關車子電源**。接回後綠條「1 秒後自動繼續」→ 自動 ARMED（斷線前是 ARMED 才會；`--no-auto-rearm` 時要按 SPACE） |
 | 紅色大框「請到 Windows 藍牙設定重新連線」 | 自動重連和藍牙重設都失敗：設定 → 藍牙與裝置 → 車子「連線」；**不用關程式**，接上後會自己恢復 |
 | ESC 後紅畫面「STOP 未確認」 | 車可能沒收到停止 → **關車子電源** |
 | 咬一下卻暫停了 | 咬太久（≥ 1.5 秒）；咬短一點 |

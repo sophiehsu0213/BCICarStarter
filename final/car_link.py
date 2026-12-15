@@ -15,7 +15,11 @@ character (BT.println), which this class uses as a heartbeat:
     the port of the paired Bluetooth device named car_name (MAC from the Windows PnP
     tree), then a handshake scan of the other ports. FTDI ports (the Cygnus EEG
     receiver) and incoming-only Bluetooth ports are never touched. On success: three
-    STOPs, and the program stays DISARMED until the operator arms again
+    STOPs, the turning-speed setup, then one more STOP whose echo must arrive (the wheels
+    are stopped) before on_reconnect runs. Auto re-arm (12/15, AutoRearm below): a program
+    that was ARMED when the link was lost arms again rearm_hold_s (1 s) after that, with its
+    queue / combo count / votes cleared and everything detected meanwhile dropped; DISARMED
+    or PAUSED stays so. --no-auto-rearm: stays DISARMED until the operator arms again
   * close(): STOP, then wait for its echo (retried up to confirm_s)
   * turning speed: after every connect and reconnect (after the STOPs, before the program may
     arm: usable stays False meanwhile) send SPEED_UP '7' x reset_up, then SPEED_DOWN '8' x
@@ -32,7 +36,8 @@ no admin rights needed; the Cygnus receiver is an FTDI USB serial port, not Blue
 the link is still down after that, status() asks for a manual reconnect in Windows' Bluetooth
 settings; the rounds go on, so a manual reconnect is picked up without restarting.
 Every event (connect / probe / lost / reopen_try / reopen_fail + error / reconnected /
-bt_reset / speed_setup) and a status row every second go to log_path (CSV), if given.
+bt_reset / speed_setup / stop_reply / auto_rearm) and a status row every second go to
+log_path (CSV), if given.
 
 core/car_serial.py is the teammates' module and is not modified: only its port ranking
 and handshake helpers are reused.
@@ -224,6 +229,9 @@ class CarLink:
                 self._say(f"[CAR] cannot write the link log {log_path}: {e}", red=True)
         self.log_path = log_path
         self.mock_echo = mock_echo
+        self.mock_stop_reply_ok = True
+        self.stop_reply_t: Optional[float] = None   # echo of the STOP sent after the last reconnect
+        self.resume_hint: Optional[Callable[[], str]] = None   # program: text for the green banner
         if mock:
             self.port, self.connected, self.ever_connected, self.echo_seen = "MOCK", True, True, mock_echo
             self.last_rx = time.time() if mock_echo else 0.0
@@ -380,8 +388,8 @@ class CarLink:
                 self.last_error = "mock: link still down"
                 self._event("reopen_fail", self.last_error)
                 return False
-            with self.io:
-                self.mock_fault, self.connected = None, True
+            with self.io:                             # mock_stop_reply_ok False: back, but the car stays silent
+                self.mock_fault, self.connected = (None if self.mock_stop_reply_ok else "silent"), True
                 self.last_rx = time.time() if self.echo_seen else self.last_rx
             return True
         cands = self._candidates()
@@ -393,6 +401,31 @@ class CarLink:
             if self._open(dev, need_echo=need):
                 return True
         return False
+
+    def _wait_stop_reply(self) -> bool:
+        """After a reconnect: send STOP and wait (<= timeout_s) for its echo, so the car is known
+        to have stopped before the program may drive again. A car that never echoed: skipped."""
+        if not self.echo_seen:
+            self.stop_reply_t = None
+            self._event("stop_reply", "skipped: the car never echoed (allow_no_echo)")
+            return True
+        t0 = time.time()
+        with self.io:
+            self.pending_since = None
+        self._write("0")
+        while time.time() - t0 < self.timeout_s and self.connected:
+            self._read()
+            if self.pending_since is None and self.last_rx >= t0:
+                self.stop_reply_t = time.time()
+                self._event("stop_reply", f"{(self.stop_reply_t - t0) * 1000:.0f} ms")
+                return True
+            time.sleep(0.02)
+        self._event("stop_reply", "NO REPLY")
+        return False
+
+    def log_event(self, kind: str, detail: str = ""):
+        """For the programs (e.g. auto_rearm): one row in the link log."""
+        self._event(kind, detail)
 
     def _bt_reset(self) -> bool:
         """Windows Bluetooth radio off / on. Mock: simulated (mock_bt_reset_ok)."""
@@ -546,6 +579,12 @@ class CarLink:
                             time.sleep(0.05)
                         self.last_command = "0"
                         self._speed_setup()
+                        if not self._wait_stop_reply():          # wheels not confirmed stopped
+                            self._reconnecting = False
+                            self._lost(f"no reply to STOP after reconnect ({self.timeout_s:g} s)")
+                            next_try = time.time() + self.reconnect_s
+                            continue
+                        self._reconnecting = False           # usable from here (callbacks may arm)
                         self.reconnected_t = time.time()
                         self._event("reconnected", f"{self.port} after {self.attempts} rounds, "
                                     f"{self.reconnected_t - (self.lost_t or self.reconnected_t):.1f} s")
@@ -626,7 +665,8 @@ class CarLink:
                 return "lost", "車子斷線！請關車子電源  (CAR LINK LOST - TURN THE CAR OFF)"
             return "lost", "找不到車子（配對、開電源）  (NO CAR CONNECTED)"
         if self.reconnected_t and now - self.reconnected_t < 6.0:
-            return "info", f"已重新連線 {self.port}，按 SPACE 重新啟動  (RECONNECTED {self.port})"
+            hint = self.resume_hint() if self.resume_hint else "按 SPACE 重新啟動"
+            return "info", f"已重新連線 {self.port}，{hint}  (RECONNECTED {self.port})"
         if not self.echo_seen:
             if self.allow_no_echo:
                 return "warn", f"車子沒有回應：無法偵測斷線  (NO ECHO FROM {self.port})"
@@ -651,3 +691,75 @@ class CarLink:
         with self.io:
             self.mock_fault = kind
             self.mock_down_until = time.time() + down_s
+
+
+class AutoRearm:
+    """Shared by the car programs' controllers (12/15): what to do with ARMED across a lost link.
+
+    lost(armed): remember whether the program was ARMED (a second loss before re-arming keeps the
+    first answer). back(arm): the link is back (STOP echoed); if it was ARMED and enabled, call
+    arm() rearm_hold_s later. blocked(): True while the link is down and for rearm_hold_s after it
+    is back - the controllers drop every detected event then (no command within rearm_hold_s).
+    cancel(): the operator pressed SPACE meanwhile - their choice wins.
+    """
+
+    def __init__(self, enabled: bool = True, hold_s: float = 1.0):
+        self.enabled, self.hold_s = enabled, float(hold_s)
+        self.link_down = False
+        self.was_armed = False
+        self.pending = False                       # re-arm scheduled
+        self.hold_until = 0.0
+        self.rearmed_t: Optional[float] = None     # last automatic re-arm
+        self.count = 0
+        self.log: Optional[Callable[[str, str], None]] = None   # e.g. CarLink.log_event
+        self._timer: Optional[threading.Timer] = None
+
+    def lost(self, armed: bool):
+        if not self.link_down:
+            self.was_armed = armed or self.pending
+        self.link_down = True
+        self.pending = False
+        self._stop_timer()
+
+    def back(self, arm: Callable[[], bool]):
+        self.link_down = False
+        self.hold_until = time.time() + self.hold_s
+        if self.enabled and self.was_armed:
+            self.pending = True
+            self._timer = threading.Timer(self.hold_s, self._fire, args=(arm,))
+            self._timer.daemon = True
+            self._timer.start()
+        elif self.log:
+            self.log("auto_rearm", "no: " + ("disabled (--no-auto-rearm)" if not self.enabled
+                                             else "was DISARMED / PAUSED before the loss"))
+
+    def _fire(self, arm: Callable[[], bool]):
+        if self.link_down or not self.pending:
+            return
+        self.pending = False
+        ok = arm()
+        if ok:
+            self.rearmed_t = time.time()
+            self.count += 1
+        if self.log:
+            self.log("auto_rearm", "ARMED" if ok else "refused (link not usable)")
+
+    def cancel(self):
+        self.pending = False
+        self._stop_timer()
+
+    def _stop_timer(self):
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def blocked(self) -> bool:
+        return self.link_down or time.time() < self.hold_until
+
+    def hint(self) -> str:
+        """Green-banner text after a reconnect."""
+        if self.pending:
+            return f"{self.hold_s:g} 秒後自動繼續"
+        if self.rearmed_t and time.time() - self.rearmed_t < 6.0:
+            return "已自動繼續（ARMED）"
+        return "按 SPACE 重新啟動"
