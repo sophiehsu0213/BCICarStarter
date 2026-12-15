@@ -15,8 +15,11 @@ by clench, so the control still contains EEG.
 Keys: SPACE arm / disarm, ESC quit, R reset the simulated car.
 Pause gesture (legal in the race): hold a clench for pause_hold_s (1.5 s) = disarm / arm;
   it never steps, and an ordinary clench therefore fires on release.
+Eyes closed (alpha, final/alpha.py) for alpha_hold_s (5 s) = STOP (disarm; it never arms), when the
+  profile has a usable alpha_thr from hybrid_calibrate; --no-alpha turns it off.
 Mock EEG: J = clench (press 2 / 3 times quickly for a combo), H = held clench (pause),
-          B / N / M = blink x1 / x2 / x3; mode B also A / D = look left / right, S = centre.
+          B / N / M = blink x1 / x2 / x3, E = eyes closed / open;
+          mode B also A / D = look left / right, S = centre.
 Mock car: K / L = simulate a lost car link (write error / no echo).
 The car link (final/car_link.py) is watched: if it drops, the program disarms, drops queued
 commands, shows a red banner and reconnects on its own; if it was ARMED it arms again 1 s
@@ -28,6 +31,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import pygame
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -44,14 +48,14 @@ EVENT_NAMES = {"clench": "CLENCH x1", "clench2": "CLENCH x2", "clench3": "CLENCH
                "blink1": "BLINK x1", "blink2": "BLINK x2", "blink3": "BLINK x3", "blink4": "BLINK x4"}
 
 
-def bar(screen, text, x, y, w, label, value, thr, vmax, col=st.CYAN):
+def bar(screen, text, x, y, w, label, value, thr, vmax, col=st.CYAN, unit="uV", digits=1):
     text.draw(screen, label, (x, y))
     bx = x + text.font.size("EMG (clench) ")[0]
     pygame.draw.rect(screen, st.GREY, (bx, y + 3, w, 12), 1)
     screen.fill(col if value < thr else st.GREEN, (bx, y + 3, int(w * min(1.0, max(0.0, value / vmax))), 12))
     tx = bx + int(w * min(1.0, thr / vmax))
     pygame.draw.line(screen, st.RED, (tx, y), (tx, y + 18), 2)
-    text.draw(screen, f"{value:6.1f} uV  (thr {thr:.1f})", (bx + w + 8, y))
+    text.draw(screen, f"{value:6.{digits}f} {unit}  (thr {thr:.{digits}f})", (bx + w + 8, y))
 
 
 def main():
@@ -65,6 +69,8 @@ def main():
                    help="Allow arming although the car never answered (a lost link then cannot be detected)")
     p.add_argument("--bt-reset", choices=("auto", "off"), default="auto",
                    help="auto (default): after 3 failed reconnect rounds turn Windows Bluetooth off and on")
+    p.add_argument("--no-alpha", action="store_true",
+                   help="Turn off the eyes-closed (alpha) stop even if the profile has it")
     p.add_argument("--no-auto-rearm", action="store_true",
                    help="After a reconnect stay DISARMED until SPACE (default: ARMED again 1 s after the STOP "
                         "echo if it was ARMED when the link was lost)")
@@ -82,6 +88,8 @@ def main():
     hp = prof["hybrid"]
     if args.turns_by:
         hp["turns_by"] = args.turns_by
+    if args.no_alpha:
+        hp["alpha_enabled"] = False
     acts = active_actions(hp, args.turns)
     combos = args.turns != "ssvep" and turns_by(hp) == "clench"
     print("[INFO] Mapping: " + ", ".join(f"{EVENT_NAMES.get(k, k)} = {v.upper()}" for k, v in acts.items())
@@ -110,6 +118,11 @@ def main():
     car.resume_hint = ctrl.rearm.hint
     print(f"[INFO] After a reconnect: " + (f"ARMED again {ctrl.rearm.hold_s:g} s after the STOP echo "
           "(if it was ARMED)" if ctrl.rearm.enabled else "stays DISARMED until SPACE (--no-auto-rearm)"))
+    al = ctrl.det.alpha
+    print("[INFO] Alpha stop: " + (f"eyes closed {al.hold_s:g} s -> STOP ({'+'.join(hp['alpha_channels'])}, "
+                                   f"{al.ref}, {al.metric}, thr {al.thr:.3f})" if al.enabled else
+                                   "off" + (" (--no-alpha)" if args.no_alpha else
+                                            " (not calibrated / not usable for this profile)")))
     ctrl.start()
     hold_s = float(hp.get("pause_hold_s") or 0.0)
 
@@ -126,6 +139,7 @@ def main():
     cx, cy = w // 2, int(h * 0.55)
 
     clock = pygame.time.Clock()
+    n_alpha = 0                                    # alpha stops seen (beep: the operator's eyes are closed)
     mock_end = 0                                   # sample where the last mock clench ends
     t0 = time.perf_counter()
     frame_times = []
@@ -156,6 +170,9 @@ def main():
                         n = {pygame.K_b: 1, pygame.K_n: 2, pygame.K_m: 3}[k]
                         src.mock_blinks(n)
                         ctrl.mock_event = f"blink{n}"
+                    elif args.mock_eeg and k == pygame.K_e:                       # eyes closed / open
+                        src.mock_eyes_closed = not src.mock_eyes_closed
+                        ctrl.mock_event = "eyes_closed" if src.mock_eyes_closed else "eyes_open"
                     elif args.mock_eeg and targets and k in (pygame.K_a, pygame.K_d, pygame.K_s):
                         src.mock_freq = {pygame.K_a: prof["freqs"]["left"], pygame.K_d: prof["freqs"]["right"],
                                          pygame.K_s: None}[k]
@@ -171,6 +188,9 @@ def main():
             if sim:
                 sim.update(dt, driver.current)
 
+            if ctrl.n_alpha_stops > n_alpha:
+                n_alpha = ctrl.n_alpha_stops
+                st.beep(440.0, 0.8)                    # long low tone: stopped by closed eyes - open them
             screen.fill(st.BLACK)
             for lb, r in targets.items():
                 st.draw_target(screen, r, prof["freqs"][lb], t)
@@ -206,6 +226,13 @@ def main():
             vmax = max(3.0 * hp["clench_uv"], 1.0)
             bar(screen, small, px, y, bar_w, "EMG (clench)", ctrl.det.env, hp["clench_uv"], vmax)
             y += small.font.get_linesize() + 4
+            if al.enabled:
+                v = al.value if np.isfinite(al.value) else 0.0
+                bar(screen, small, px, y, bar_w, "Alpha (eyes)", v, al.thr, 2.0 * al.thr, unit="", digits=2)
+                y += small.font.get_linesize() + 2
+                warn.draw(screen, al.countdown() + "  -> 停車 (STOP)", (px, y),
+                          st.RED if al.run_s >= 0.5 * al.hold_s else (st.CYAN if al.run_s > 0 else st.GREY))
+                y += warn.font.get_linesize() + 4
             if combos:
                 n_c = len(ctrl.det.ccombo.hits)
                 small.draw(screen, "clenches in combo: " + ("o " * n_c if n_c else "-"), (px, y),
@@ -240,7 +267,8 @@ def main():
                           "眨太多下，請停 1 秒再重來  (TOO MANY BLINKS)", (px, y), st.RED)
             if args.mock_eeg:
                 keys = ("J clench (x2 / x3 quickly = combo)" if combos else "J clench") + \
-                    ", H hold clench, B/N/M blink x1/x2/x3" + (", A/D/S gaze" if targets else "")
+                    ", H hold clench, B/N/M blink x1/x2/x3, E eyes closed/open" + (", A/D/S gaze" if targets else "") \
+                    + ("  [EYES CLOSED]" if src.mock_eyes_closed else "")
                 small.draw(screen, f"[MOCK EEG] {keys}", (10, 10), st.YELLOW)
             if args.mock_car:
                 small.draw(screen, "[MOCK CAR] K / L = lose the link (write error / no echo)", (10, h - 26),

@@ -10,7 +10,9 @@ are sent (the step timing - busy, settle, refractory - is the same as driving).
           look at the centre + 30 s x 2; eyes closed 10 s (beep = open).
   hybrid: clench once / twice / three times x N (profile turns_by "clench", default) or
           clench / blink twice / blink three times (turns_by "blink"), 5 s each; relax 30 s;
-          read numbers aloud 15 s; swallow 3 times; turn the head 10 s.
+          read numbers aloud 15 s; swallow 3 times; turn the head 10 s; with the profile's alpha stop
+          (hybrid_calibrate found it usable; --no-alpha = off) also eyes closed 8 s x3 (beep = open):
+          each must give one alpha_stop, and any other alpha_stop counts as a false stop.
           (--turns ssvep: clench, look LEFT, look RIGHT.)
   2 s pause between prompts; SPACE starts, ESC aborts (what was done is scored and saved).
 
@@ -56,6 +58,7 @@ if hasattr(sys.stdout, "reconfigure"):
 CRITERIA = {"hit_rate": 0.80, "wrong_ratio": 0.10, "idle_fp_per_min": 1.0, "latency_s": 4.0}
 QUIET_S = {"idle": 30.0, "eyes_closed": 10.0, "relax": 30.0, "talk": 15.0, "swallow": 12.0, "head": 10.0}
 EYES_OPEN_S = 3.0
+ALPHA_TRIALS, ALPHA_CLOSED_S = 3, 8.0   # hybrid with alpha: eyes closed 8 s x3 -> one alpha_stop each
 NUMBERS = "3 8 1 5 9 2 7 4 6 0 5 3 8 2 9 1 7 6"
 
 PROMPT = {"left": "Look at LEFT", "forward": "Look at FORWARD", "right": "Look at RIGHT",
@@ -75,7 +78,7 @@ TITLE_ZH = {"idle": "中央", "eyes_closed": "閉眼", "relax": "放鬆", "talk"
 COMMANDS = ("clench", "clench2", "clench3", "blink2", "blink3")
 
 
-def build_plan(mode, labels, reps, trial_s, pause_s, turns="blink", seed=None, by="blink"):
+def build_plan(mode, labels, reps, trial_s, pause_s, turns="blink", seed=None, by="blink", alpha=False):
     """[(kind, seconds)]; kinds are PROMPT keys. Pauses between all prompts."""
     rng = random.Random(seed)
     if mode == "ssvep":
@@ -93,6 +96,8 @@ def build_plan(mode, labels, reps, trial_s, pause_s, turns="blink", seed=None, b
         body = [("relax", QUIET_S["relax"])] + trials[:k // 2] + [("talk", QUIET_S["talk"]),
                                                                   ("swallow", QUIET_S["swallow"])] + \
             trials[k // 2:] + [("head", QUIET_S["head"])]
+        if alpha:                                   # eyes closed -> alpha_stop (scored on its own)
+            body += [("eyes_closed", ALPHA_CLOSED_S)] * ALPHA_TRIALS
     plan = []
     for kind, dur in body:
         plan += [("pause", pause_s), (kind, dur)]
@@ -124,7 +129,7 @@ def marker_of(kind, mode):
 
 
 # ---------------------------------------------------------------- scoring
-def score(segments, steps, mode, window_s, outputs):
+def score(segments, steps, mode, window_s, outputs, alpha_stops=None):
     """
     segments: [{"kind", "expected", "t0", "t1"}] in order; steps: [(time, label)] executed.
     A step belongs to the prompt shown when it was executed. Hybrid: a step during the pause
@@ -215,6 +220,19 @@ def score(segments, steps, mode, window_s, outputs):
                                         f"{summary['latency_mean_s']:.1f} s") + f" > {CRITERIA['latency_s']:g} s")
     if mode == "ssvep" and quiet.get("eyes_closed", {}).get("steps", 0):
         fails.append("steps with eyes closed")
+    if alpha_stops is not None:                 # hybrid with alpha: [time] of every alpha_stop
+        closed = [(s["t0"], s["t1"]) for s in segments if s["kind"] == "eyes_closed"]
+        tail = EYES_OPEN_S + 0.5                # the 2 s window still holds alpha after opening
+        hit = sum(1 for t0, t1 in closed if any(t0 <= t < t1 + tail for t in alpha_stops))
+        false = [t for t in alpha_stops if not any(t0 <= t < t1 + tail for t0, t1 in closed)]
+        lat = [min(t for t in alpha_stops if t0 <= t < t1 + tail) - t0 for t0, t1 in closed
+               if any(t0 <= t < t1 + tail for t in alpha_stops)]
+        summary["alpha"] = {"trials": len(closed), "hits": hit, "false": len(false),
+                            "latency_mean_s": float(np.mean(lat)) if lat else None}
+        if closed and hit / len(closed) < CRITERIA["hit_rate"]:
+            fails.append(f"alpha stop {hit}/{len(closed)} eyes-closed trials")
+        if len(false) > 1:
+            fails.append(f"{len(false)} alpha stops with the eyes open")
     summary["ready"] = not fails
     summary["fails"] = fails
     confusion = {"rows": list(conf), "cols": list(outputs),
@@ -228,6 +246,10 @@ def summary_line(summary):
          f"判斷正確率 {summary['accuracy'] * 100:.0f}%（{summary['correct_steps']} 對 / {summary['wrong_steps']} 錯），"
          f"{TITLE_ZH.get(summary['idle_key'], summary['idle_key'])}"
          f"誤觸 {summary['idle_fp_per_min']:.1f}/分，平均延遲 " + ("-" if lat is None else f"{lat:.1f} s"))
+    a = summary.get("alpha")
+    if a:
+        s += (f"，閉眼停車 {a['hits']}/{a['trials']}（誤停 {a['false']} 次"
+              + ("" if a["latency_mean_s"] is None else f"，平均 {a['latency_mean_s']:.1f} s") + "）")
     return s + (" -> 可以上場" if summary["ready"] else " -> 未達標：" + "；".join(summary["fails"]))
 
 
@@ -246,6 +268,11 @@ def print_report(classes, quiet, confusion, summary):
     print("  " + " " * 12 + "".join(f"{c:>9}" for c in confusion["cols"]))
     for r, row in zip(confusion["rows"], confusion["matrix"]):
         print(f"  {r:>12}" + "".join(f"{n:9d}" for n in row))
+    a = summary.get("alpha")
+    if a:
+        lat = "-" if a["latency_mean_s"] is None else f"{a['latency_mean_s']:.1f} s"
+        print(f"\n  alpha stop (eyes closed {ALPHA_CLOSED_S:g} s): {a['hits']}/{a['trials']} stopped, mean {lat} "
+              f"after closing; false stops (eyes open) {a['false']}")
     print("\n  " + summary_line(summary))
 
 
@@ -313,20 +340,26 @@ def main():
     p.add_argument("--windowed", action="store_true")
     p.add_argument("--autostart", action="store_true", help="Start without waiting for SPACE")
     p.add_argument("--seed", type=int, default=None, help="Prompt order seed")
+    p.add_argument("--no-alpha", action="store_true", help="Hybrid: no eyes-closed (alpha) stop and no alpha trials")
     args = p.parse_args()
 
     prof = load_profile(args.profile)
     subject = args.subject or prof["name"]
     hybrid = args.mode == "hybrid"
+    if args.no_alpha:
+        prof["hybrid"]["alpha_enabled"] = False
+    alpha_on = hybrid and bool(prof["hybrid"].get("alpha_enabled")) and prof["hybrid"].get("alpha_thr") is not None
     trial_s = args.trial_s or (5.0 if hybrid else 8.0)
     labels, freqs = ordered_freqs(prof)
     freq_of = dict(zip(labels, freqs))
     actions = active_actions(prof["hybrid"], args.turns) if hybrid else {}
     by = "ssvep" if args.turns == "ssvep" else turns_by(prof["hybrid"])
-    plan = build_plan(args.mode, labels, args.reps, trial_s, args.pause_s, args.turns, args.seed, by)
+    plan = build_plan(args.mode, labels, args.reps, trial_s, args.pause_s, args.turns, args.seed, by, alpha_on)
     total = sum(d for _, d in plan)
     print(f"[INFO] online check, {args.mode}{' (turns by: ' + by + ')' if hybrid else ''}, profile "
-          f"{prof['name']}: {len(plan)} phases, about {total / 60:.1f} min")
+          f"{prof['name']}: {len(plan)} phases, about {total / 60:.1f} min"
+          + (f"; alpha stop: eyes closed {ALPHA_CLOSED_S:g} s x{ALPHA_TRIALS}" if alpha_on else
+             ("; alpha stop off" if hybrid else "")))
 
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
     car = CarController(mock=True)
@@ -410,6 +443,8 @@ def main():
                     ctrl.armed = True
                 phase_t0 = t
                 kind, _ = plan[phase_i]
+                if hybrid and not ctrl.armed and ctrl.last_event.startswith("EYES CLOSED"):
+                    ctrl.armed = True                  # this check never drives: keep scoring after an alpha stop
                 src.add_marker(marker_of(kind, args.mode), now())
                 segments.append({"i": len(segments), "kind": kind, "t0": time.time(), "t1": None,
                                  "expected": expected_label(kind, args.mode, actions)})
@@ -454,6 +489,9 @@ def main():
                 info = f"EMG {ctrl.det.env:5.1f}/{prof['hybrid']['clench_uv']:.1f} uV   " + (
                     f"clenches in combo {len(ctrl.det.ccombo.hits)}" if ctrl.det.ccombo else
                     f"Fp1 {ctrl.det.combo.det.last_peak_uv:5.0f}/{prof['hybrid']['blink_uv']:.0f} uV")
+                al = ctrl.det.alpha
+                if al.enabled:
+                    info += f"   alpha {al.value:5.2f}/{al.thr:.2f}  closed {al.run_s:3.1f}/{al.hold_s:g} s"
             else:
                 info = "score-baseline " + " ".join(f"{lb} {s:+.3f}" for lb, s in zip(ctrl.labels, ctrl.scores))
             small.draw(screen, info + ("   [MOCK EEG]" if mock else ""), (10, h - 26), st.GREY)
@@ -482,7 +520,11 @@ def main():
     if not segments:
         print("[INFO] Nothing done.")
         sys.exit(1)
-    classes, quiet, confusion, summary = score(segments, steps, args.mode, window_s, outputs)
+    alpha_stops = None
+    if alpha_on:
+        with ctrl.lock:
+            alpha_stops = [h["t"] for h in ctrl.history if h["event"] == "alpha_stop"]
+    classes, quiet, confusion, summary = score(segments, steps, args.mode, window_s, outputs, alpha_stops)
     print_report(classes, quiet, confusion, summary)
     t_ref = segments[0]["t0"]
     out = {"subject": subject, "profile": prof["name"], "mode": args.mode, "turns": args.turns if hybrid else None, "turns_by": by if hybrid else None,

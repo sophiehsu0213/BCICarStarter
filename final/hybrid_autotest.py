@@ -19,6 +19,9 @@ Clench combos (profile turns_by "clench", the default since 12/11): clench x1 / 
 4 clenches -> one right + "too many" (combos must be > clench_combo_gap_s apart); single blinks 30 s and talk/swallow EMG 30 s -> 0 steps.
 Mode B (--turns ssvep): clench 5 -> forward 5; gaze left / right 10 s -> >= 3 correct,
 <= 1 wrong after the first window; centre 30 s -> <= 1 step.
+Alpha stop (profiles with alpha_enabled, e.g. mockhybrid; mock key E in hybrid_car): no alpha_stop
+during the whole round of driving (eyes open); eyes closed 6 s then open x3 -> STOP (disarmed) 3/3; once
+more with the eyes kept closed 4 s after the stop: nothing moves, nothing arms; eyes closed 3 s x3 -> no stop.
 Latency = from the end of the clench / last blink to the command (mean, max).
 """
 
@@ -163,6 +166,30 @@ def main():
         cnt = collections.Counter(h["label"] for h in ex)
         return cnt, collections.Counter(h["event"] for h in seg)
 
+    def alpha_block(closed_s, n=3, after_s=0.0):
+        """Eyes closed closed_s (n times, armed before each, 3 s open between); returns
+        (stops, per-trial [(stopped, seconds from closing to the stop, moved / armed while still closed)])."""
+        out = []
+        for _ in range(n):
+            wait_idle()
+            ctrl.set_armed(True)
+            time.sleep(3.0)
+            s0 = src.n_total
+            src.mock_eyes_closed = True
+            time.sleep(closed_s)
+            t_closed_end = src.n_total
+            time.sleep(after_s)
+            moved = executed_between(t_closed_end, src.n_total) if after_s else []
+            armed_closed = ctrl.armed if after_s else None
+            src.mock_eyes_closed = False
+            time.sleep(2.5)                                  # the 2 s window still holds alpha after opening
+            with ctrl.lock:
+                st_ = [h for h in ctrl.history if h["event"] == "alpha_stop" and s0 <= h["end"] < src.n_total]
+            stopped = bool(st_) and st_[0]["label"] == "stop"
+            out.append((stopped, (st_[0]["end"] - s0) / fs if st_ else None, len(moved), armed_closed))
+        ctrl.set_armed(True)
+        return sum(1 for o in out if o[0]), out
+
     def gaze_block(label, seconds):
         src.mock_freq = prof["freqs"].get(label)
         s0 = src.n_total
@@ -179,6 +206,7 @@ def main():
     try:
         for r in range(1, args.rounds + 1):
             print(f"=== round {r} ===")
+            round_s0 = src.n_total
             label = hp["actions"].get("clench", "forward")
             fire1 = (lambda: src.mock_clenches(1)) if by == "clench" else clench
             hits, wrong, cnt = event_block("clench", label, fire1)
@@ -256,6 +284,32 @@ def main():
                 ok = bad == 0
                 print(f"  talk/swallow EMG 30s ({n} bursts): {bad} unwanted {cnt}  {'PASS' if ok else 'FAIL'}")
                 passed &= ok
+            al = ctrl.det.alpha
+            if al.enabled:
+                with ctrl.lock:
+                    false_a = [h for h in ctrl.history if h["event"] == "alpha_stop" and h["end"] >= round_s0]
+                ok = not false_a
+                print(f"  alpha: eyes open during the whole round ({(src.n_total - round_s0) / fs:.0f} s): "
+                      f"{len(false_a)} alpha_stop  {'PASS' if ok else 'FAIL'}")
+                passed &= ok
+                stops, trials = alpha_block(6.0)
+                ok = stops == 3
+                print(f"  alpha: eyes closed 6 s (then open) x3 -> STOP {stops}/3 (at " + ", ".join(
+                    f"{t:.1f}" if t is not None else "-" for _, t, _, _ in trials) + " s after closing)"
+                    f"  {'PASS' if ok else 'FAIL'}")
+                passed &= ok
+                stops, trials = alpha_block(6.0, n=1, after_s=4.0)
+                (stopped, t, moved, armed_closed), = trials
+                ok = stopped and moved == 0 and armed_closed is False
+                print(f"  alpha: after the stop eyes kept closed 4 s more -> steps {moved}, armed {armed_closed}"
+                      f"  {'PASS' if ok else 'FAIL'}")
+                passed &= ok
+                stops, trials = alpha_block(3.0)
+                ok = stops == 0
+                print(f"  alpha: eyes closed 3 s x3 -> {stops} stops  {'PASS' if ok else 'FAIL'}")
+                passed &= ok
+            elif r == 1:
+                print("  alpha: off in this profile (no alpha scenarios)")
     finally:
         ctrl.close()
         src.close()

@@ -1,7 +1,13 @@
 """
 Calibrate the hybrid controls for one operator.
 
-turns_by "clench" (default since 12/11), about 2.5 min of on-screen prompts:
+First (12/15, alpha stop): eyes open looking at a cross 10 s / eyes closed 10 s, x3; a short high beep
+= close, a long low beep = open (the operator hears when to open). final/alpha.py compares the two
+(per channel AUC, raw and CAR), picks channels / reference / metric, sets alpha_thr near the top of
+eyes open and replays the 5 s rule; if eyes closed / open are not separable it prints
+"Alpha 不可用" and saves alpha_enabled false (everything else as usual). --no-alpha skips the phases.
+
+turns_by "clench" (default since 12/11), about 2.5 min (+1 min eyes) of on-screen prompts:
   relax 20 s -> clench once x5 -> clench twice x5 -> clench three times x5 -> hold 2 s x3
   -> talk / swallow 30 s
   sets clench_uv (between resting / talking EMG and the weakest clench) and
@@ -31,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from final.calibrate import epochs_of, load_recording  # noqa: E402
 from final.config import RECORDING_DIR, load_profile, save_profile  # noqa: E402
+from final.alpha import analyse_alpha  # noqa: E402
 from final.hybrid import active_actions, replay, turns_by  # noqa: E402
 
 DO_S = {"clench": 2.0, "blink2": 2.5, "blink3": 3.0, "clench2": 3.0, "clench3": 4.0, "hold": 3.5}
@@ -38,6 +45,9 @@ PROMPT = {"clench": "CLENCH your jaw once (about 0.5 s)", "blink2": "Blink TWICE
           "clench2": "Clench TWICE (short, quick)", "clench3": "Clench THREE times (short, quick)",
           "hold": "Clench and HOLD for 2 seconds"}
 REST_S, RELAX_S, NATURAL_S, REPS = 2.0, 20.0, 30.0, 5
+EYES_S, EYES_REPS = 10.0, 3     # eyes open (look at the cross) / eyes closed, alternating, first in the plan
+EYE_MSG = {"eyes_open": "Eyes OPEN - look at the cross  (睜眼看十字)",
+           "eyes_closed": "CLOSE your eyes - open them at the next BEEP  (閉眼，聽到嗶聲再睜開)"}
 TALK_S, HOLD_REPS = 30.0, 3
 NUMBERS = "1 2 3 4 5 6 7 8 9 10 ... (then swallow a few times)"
 GAP_MIN_S, GAP_MAX_S = 0.6, 1.0     # clench_combo_gap_s limits (0.5 split doubles in the mock test, 12/11)
@@ -45,8 +55,12 @@ BLINK_FLOOR_UV = 50.0          # Fp1 background reaches ~45 uV (starter_car note
 BLINK_CANDIDATES = ("Fp1", "Fp2")   # frontal channels where blinks show as positive peaks
 
 
-def build_plan(reps=REPS, by="clench"):
-    plan = [("relax", "", RELAX_S)]
+def build_plan(reps=REPS, by="clench", eyes=True):
+    plan = []
+    if eyes:                                       # alpha: eyes open / closed x EYES_REPS
+        for _ in range(EYES_REPS):
+            plan += [("eyes_open", "", EYES_S), ("eyes_closed", "", EYES_S)]
+    plan += [("relax", "", RELAX_S)]
     kinds = ("clench", "clench2", "clench3") if by == "clench" else ("clench", "blink2", "blink3")
     for kind in kinds:
         for _ in range(reps):
@@ -67,13 +81,13 @@ def record(args) -> Path:
     from final import stimulus as st
 
     by = args.turns_by
-    plan = build_plan(args.reps, by)
+    plan = build_plan(args.reps, by, eyes=not args.no_alpha)
     total = sum(d for *_, d in plan)
     print(f"[INFO] {len(plan)} phases, about {total / 60:.1f} min.")
     src = EEGSource(stream_name=args.stream, mock=args.mock_eeg).start()
     screen = st.open_window(args.windowed, "Hybrid calibration recording")
     w, h = screen.get_size()
-    big, small = st.Text(max(22, h // 20), mono=False), st.Text(max(14, h // 48))
+    big, small = st.Text(max(22, h // 20), mono=False, zh=True), st.Text(max(14, h // 48))
     rng = random.Random()
     started, aborted = args.autostart, False
     phase_i, phase_start, next_natural = -1, 0.0, 0.0
@@ -95,7 +109,8 @@ def record(args) -> Path:
             screen.fill(st.BLACK)
             if not started:
                 big.draw(screen, "Press SPACE to start", (w // 2, h // 2), st.WHITE, "center")
-                what = (f"relax, clench once / twice / three times x{args.reps}, hold x{HOLD_REPS}, talk"
+                what = (f"eyes open / closed x{EYES_REPS} (beep = change), " if not args.no_alpha else "") + \
+                    (f"relax, clench once / twice / three times x{args.reps}, hold x{HOLD_REPS}, talk"
                         if by == "clench" else
                         f"relax, clench x{args.reps}, double / triple blinks x{args.reps}, natural blinking")
                 small.draw(screen, f"~{total / 60:.1f} min: {what}", (w // 2, h // 2 + 50), st.GREY, "midtop")
@@ -111,7 +126,12 @@ def record(args) -> Path:
                 src.add_marker(f"{kind}:{lb}" if lb else kind, now())
                 if kind == "do":
                     st.beep()
+                elif kind == "eyes_closed":
+                    st.beep(880.0, 0.25)                            # close now
+                elif kind == "eyes_open" or (kind == "relax" and phase_i > 0 and plan[phase_i - 1][0] == "eyes_closed"):
+                    st.beep(523.0, 0.7)                             # long low tone: open your eyes
                 if args.mock_eeg:                                   # simulated operator
+                    src.mock_eyes_closed = kind == "eyes_closed"
                     if kind == "do" and lb in ("clench2", "clench3"):
                         src.mock_clenches(int(lb[-1]), lead_s=rng.uniform(0.3, 0.6))
                     elif kind == "do" and lb == "hold":
@@ -133,7 +153,11 @@ def record(args) -> Path:
                 src.mock_clench(dur_s=rng.uniform(0.1, 0.25), uv=rng.uniform(3.0, 6.0))
                 next_natural = t + rng.uniform(0.4, 1.5)
             remaining = dur - (t - phase_start)
-            msg = {"relax": "Relax, eyes open, look at the centre (blink normally)",
+            if kind == "eyes_open":                                         # fixation cross
+                pygame.draw.line(screen, st.WHITE, (w // 2 - 30, h // 2 + 80), (w // 2 + 30, h // 2 + 80), 4)
+                pygame.draw.line(screen, st.WHITE, (w // 2, h // 2 + 50), (w // 2, h // 2 + 110), 4)
+            msg = {"eyes_open": EYE_MSG["eyes_open"], "eyes_closed": EYE_MSG["eyes_closed"],
+                   "relax": "Relax, eyes open, look at the centre (blink normally)",
                    "rest": "Rest", "natural": "Look at the screen, blink naturally",
                    "talk": "Read aloud: " + NUMBERS,
                    "do": PROMPT.get(lb, lb)}[kind]
@@ -466,6 +490,8 @@ def main():
                    help="Pick Fp1 or Fp2 for blinks, whichever separates them better (default on)")
     p.add_argument("--turns-by", choices=("clench", "blink"), default=None,
                    help="clench = clench combos turn (default), blink = blink combos turn (default: the profile's)")
+    p.add_argument("--no-alpha", action="store_true",
+                   help="Skip the eyes open / closed phases (alpha stays as in the profile, off by default)")
     p.add_argument("--no-save", action="store_true", help="Print only; write no report and no profile")
     args = p.parse_args()
 
@@ -476,6 +502,18 @@ def main():
     if not path:
         raise SystemExit("Nothing recorded.")
     hp, report = analyse(path, prof, args.auto_blink_channel, args.turns_by)
+    rec = load_recording(path)
+    eps = epochs_of(rec)
+    if any(kind == "eyes_closed" for kind, *_ in eps):
+        ra = analyse_alpha(rec, eps, hp)
+        hp = {**hp, **ra.get("hybrid", {"alpha_enabled": False})}
+        if not ra.get("usable"):
+            print("  Alpha 不可用：alpha 停車關閉（其他功能照常）。ALPHA STOP DISABLED for this profile.")
+        report["alpha"] = {k: v for k, v in ra.items() if k != "hybrid"}
+    else:
+        print("\n[Alpha] this recording has no eyes open / closed phases: alpha settings unchanged "
+              f"(alpha_enabled {hp.get('alpha_enabled')})")
+    report["hybrid"] = hp
     if args.no_save:
         print("\n[INFO] --no-save: nothing written.")
         return

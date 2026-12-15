@@ -156,11 +156,15 @@ def hybrid_argv(args):
         argv.append("--autostart")
     if args.windowed:
         argv.append("--windowed")
+    if args.no_alpha:
+        argv.append("--no-alpha")
     return argv
 
 
 def step_record_hybrid(args, ctx) -> bool:
     if turns_by(load_profile(args.subject)["hybrid"]) == "clench":
+        if not args.no_alpha:
+            print("  先做 1 分鐘 Alpha：睜眼看十字 10 秒 → 閉眼 10 秒，×3（短高音＝閉眼，長低音＝睜開）。")
         print("  約 2.5 分鐘：放鬆 20 秒 → 咬一下 ×5 → 咬兩下 ×5 → 咬三下 ×5 → 咬住 2 秒 ×3 → 念數字／吞口水 30 秒"
               "（依畫面提示，嗶聲時做；咬一下要短，約 0.5 秒）。")
     else:
@@ -201,6 +205,13 @@ def summarize_hybrid(rec) -> bool:
         label = "pause" if k == "hold" else (hp['actions'].get(k) or '-')
         print(f"  {k:>7} → {label:>7}：{r['hit']}/{r['trials']} 偵測到、錯 {r['wrong']}")
     print(f"  非指令時段誤觸 {chk['false']['count']} 次 / {chk['false']['seconds']:.0f} 秒")
+    a = rep.get("alpha")
+    if a:
+        if a.get("usable"):
+            print(f"  閉眼停車（Alpha）可用：{'+'.join(a['channels_chosen'])}、{a['ref']}、AUC {a['auc']:.2f}、"
+                  f"門檻 {a['alpha_thr']:.3f}；重播 {a['stops']}/{a['trials']} 停車、誤停 {a['false_stops']}")
+        else:
+            print(f"  閉眼停車（Alpha）不可用（{a.get('reason', '')}）：已關閉，停車用咬住／SPACE。")
     print("  [OK] 可以試車。" if rep["ok"] else
           "  [未達標] 建議重錄：咬牙用力一點、短而明確、每組之間停 1 秒；檢查電極與參考電極接觸。")
     print("-" * 64)
@@ -305,10 +316,11 @@ def summarize(rep: dict):
 def step_verify(args, ctx) -> bool:
     argv = ["--mode", args.mode, "--profile", args.subject]
     if args.mode == "hybrid":
-        argv += ["--turns", args.turns]
+        argv += ["--turns", args.turns] + (["--no-alpha"] if args.no_alpha else [])
         what = "咬一下／咬兩下／咬三下" if args.turns != "ssvep" and \
             turns_by(load_profile(args.subject)["hybrid"]) == "clench" else "咬牙／眨兩下／眨三下"
-        print(f"  約 3 分鐘：{what}各 5 次（嗶聲後 5 秒內做一次），再測放鬆、說話、吞口水、轉頭的誤觸。")
+        print(f"  約 3 分鐘：{what}各 5 次（嗶聲後 5 秒內做一次），再測放鬆、說話、吞口水、轉頭的誤觸；"
+              "Alpha 可用時最後再閉眼 8 秒 ×3（嗶聲睜開）。")
     else:
         print("  約 4 分鐘：依紅框注視 LEFT／FORWARD／RIGHT 各 5 次（每次 8 秒），注視中央 30 秒 ×2，閉眼 10 秒。")
     print("  車不會動；每一步都和提示比對，最後印出命中率、錯誤、誤觸、延遲。")
@@ -344,7 +356,7 @@ def step_drive(args, ctx) -> bool:
     base = ["--profile", args.subject]
     module = "hybrid_car" if args.mode == "hybrid" else "ssvep_car"
     if args.mode == "hybrid":
-        base += ["--turns", args.turns]
+        base += ["--turns", args.turns] + (["--no-alpha"] if args.no_alpha else [])
     if args.mock_eeg:
         base.append("--mock-eeg")
     if args.windowed:
@@ -399,6 +411,8 @@ def main():
                    help="Allow arming although the car never answered (a lost link then cannot be detected)")
     p.add_argument("--bt-reset", choices=("auto", "off"), default="auto",
                    help="auto (default): after 3 failed reconnect rounds turn Windows Bluetooth off and on")
+    p.add_argument("--no-alpha", action="store_true",
+                   help="Hybrid: no eyes open / closed recording and no eyes-closed (alpha) stop")
     p.add_argument("--no-auto-rearm", action="store_true",
                    help="After a reconnect stay DISARMED until SPACE (default: ARMED again 1 s after the STOP "
                         "echo if it was ARMED when the link was lost)")

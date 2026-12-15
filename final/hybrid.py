@@ -37,6 +37,7 @@ import numpy as np
 from scipy.signal import butter, iirnotch, sosfilt, tf2sos
 
 from starter_car import EDGE_GUARD_S, BlinkDetector   # teammate's detector, imported unchanged
+from final.alpha import AlphaDetector
 from final.car_link import AutoRearm
 from final.ssvep import Decider, SSVEPClassifier, baseline_vector
 
@@ -285,7 +286,8 @@ class HybridDetector:
         self.ccombo = ClenchCombo(fs, hp) if clench_combos else None
         self.combo = BlinkCombo(fs, hp)
         self.blink_row = list(ch_names).index(hp["blink_channel"])
-        self.n_need = max(self.clench.n_win, self.combo.n_win)
+        self.alpha = AlphaDetector(fs, ch_names, hp)        # eyes closed alpha_hold_s -> "alpha_stop"
+        self.n_need = max(self.clench.n_win, self.combo.n_win, self.alpha.n_win if self.alpha.enabled else 0)
         self.n_guard = int(hp["blink_guard_s"] * fs)
         self.emg_hist = collections.deque()          # (sample, env) of the last few seconds
         self.env = 0.0
@@ -330,6 +332,9 @@ class HybridDetector:
         kept, ignored, done = self.combo.update(raw[[self.blink_row]], end, self._near_emg)
         if self.ccombo is None:
             events += done
+        a = self.alpha.update(raw, end)
+        if a:
+            events.append((a, end))
         return events, {"blinks": kept, "ignored": ignored}
 
 
@@ -381,13 +386,14 @@ class HybridController(threading.Thread):
         self.can_arm: Callable[[], bool] = lambda: True   # e.g. "the car link is up"
         self.rearm = AutoRearm(True, float(self.hp.get("rearm_hold_s", 1.0)))   # .enabled = not --no-auto-rearm
         self.dropped = 0                          # events dropped while the link was down / just back
+        self.n_alpha_stops = 0                    # eyes-closed stops (the car program beeps on each)
         self.lock = threading.Lock()
         self.log_f = open(log_path, "w", newline="", encoding="utf-8")
         self.log = csv.writer(self.log_f)
         self.log.writerow(["time", "sample", "clench_env", "clench_thr", "valid_ch", "blink_peak",
                            "combo_count", "event", "action", "armed", "executed"] +
                           ([f"adj_{lb}" for lb in self.ssvep_labels] if self.ssvep else []) +
-                          ["mock_gaze", "mock_event", "car_event"])
+                          ["mock_gaze", "mock_event", "car_event", "alpha_val", "alpha_thr", "alpha_run_s"])
 
     def set_armed(self, on: bool, why: str = "", auto: bool = False) -> bool:
         """Arm / disarm (SPACE, the clench-hold pause gesture, a lost car link). Disarming stops the
@@ -448,6 +454,18 @@ class HybridController(threading.Thread):
         return self.driver.busy or time.time() - self.driver.last_done < self.prof["refractory_s"]
 
     def act(self, event: str, sample: int) -> Tuple[str, bool]:
+        if event == "alpha_stop":                 # eyes closed alpha_hold_s: stop only, never arms
+            self.n_alpha_stops += 1
+            was = self.armed
+            if was:
+                self.set_armed(False, f"EYES CLOSED {self.det.alpha.hold_s:g} s (ALPHA) -> STOPPED")
+            else:
+                self.rearm.cancel()
+                self.last_event, self.last_event_t = "alpha_stop (already stopped)", time.time()
+            with self.lock:
+                self.history.append({"t": time.time(), "sample": sample, "end": self.src.n_total - 1,
+                                     "event": event, "label": "stop" if was else "", "executed": False})
+            return ("stop" if was else ""), False
         if self.rearm.blocked():                  # link down or just back: never a command, never a pause
             self.dropped += 1
             with self.lock:
@@ -532,7 +550,10 @@ class HybridController(threading.Thread):
                     self.last_event, self.last_event_t = f"ssvep -> {dec.upper()}", time.time()
                     rows.append(("ssvep", dec, ex))
         extra = [f"{v:.4f}" for v in self.ssvep_scores] if self.ssvep is not None else []
-        extra += [self.mock_gaze(), self.mock_event, self.car_event]
+        al = self.det.alpha
+        extra += [self.mock_gaze(), self.mock_event, self.car_event,
+                  f"{al.value:.4f}" if al.enabled else "", f"{al.thr:.4f}" if al.enabled else "",
+                  f"{al.run_s:.2f}" if al.enabled else ""]
         self.mock_event = self.car_event = ""
         for ev, label, ex in rows or [("", "", False)]:
             self.log.writerow([f"{time.time():.3f}", end, f"{self.det.env:.2f}", self.hp["clench_uv"],

@@ -147,14 +147,15 @@ def exit_screen(screen, lines, color=WHITE, hold_s: float = 0.0):
         pass
 
 
-_beep_sound = None
+_beep_sounds = {}
 
 
 def beep(freq: float = 880.0, dur_s: float = 0.25):
-    """Short tone (cue for eyes-closed blocks). Silently does nothing without audio."""
-    global _beep_sound
+    """Short tone (cue for eyes-closed blocks). Silently does nothing without audio.
+    One sound is made per (freq, dur_s), so different cues really sound different."""
     try:
-        if _beep_sound is None:
+        snd = _beep_sounds.get((freq, dur_s))
+        if snd is None:
             import numpy as np
             if not pygame.mixer.get_init():
                 pygame.mixer.init(frequency=44100, size=-16, channels=1)
@@ -162,8 +163,9 @@ def beep(freq: float = 880.0, dur_s: float = 0.25):
             t = np.arange(int(sr * dur_s)) / sr
             wave = (0.4 * 32767 * np.sin(2 * np.pi * freq * t) * np.minimum(1, (dur_s - t) * 40)).astype(np.int16)
             ch = pygame.mixer.get_init()[2]
-            _beep_sound = pygame.sndarray.make_sound(wave if ch == 1 else np.repeat(wave[:, None], ch, axis=1))
-        _beep_sound.play()
+            snd = pygame.sndarray.make_sound(wave if ch == 1 else np.repeat(wave[:, None], ch, axis=1))
+            _beep_sounds[(freq, dur_s)] = snd
+        snd.play()
     except Exception:
         pass
 

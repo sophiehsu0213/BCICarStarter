@@ -47,7 +47,16 @@
     "combo_gap_s": 0.69,
     "blink_guard_s": 0.3,
     "blink_guard_level": 1.0,
-    "update_s": 0.05
+    "update_s": 0.05,
+    "alpha_enabled": true,
+    "alpha_thr": 1.7088,
+    "alpha_channels": [
+      "O1",
+      "O2"
+    ],
+    "alpha_ref": "car",
+    "alpha_metric": "rel",
+    "alpha_hold_s": 5.0
   },
   "alpha_threshold": 0.5625
 }

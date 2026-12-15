@@ -82,6 +82,17 @@ DEFAULT_PROFILE = {
         "blink_guard_level": 1.0,      # ... where EMG activity = level >= this fraction of clench_uv
                                        # (lower values fall into the resting EMG range and veto real blinks)
         "update_s": 0.05,
+        # Alpha (eyes closed) = STOP (12/15, final/alpha.py): alpha value >= alpha_thr for alpha_hold_s ->
+        # disarm (never arms). Off until hybrid_calibrate finds eyes closed / open separable (sets the keys).
+        "alpha_enabled": False,
+        "alpha_thr": None,
+        "alpha_channels": ["O1", "O2"],
+        "alpha_ref": "car",            # "car" (common average over the usable EEG channels) or "none"
+        "alpha_metric": "rel",         # "rel" = 8-13 Hz / (4-7 + 14-30 Hz) power, "log" = log10 8-13 Hz power
+        "alpha_hold_s": 5.0,
+        "alpha_dip_s": 0.5,            # dips below alpha_thr shorter than this do not restart the count
+        "alpha_reset_s": 1.0,          # after a stop, eyes open (below alpha_thr) this long before the next
+        "rearm_hold_s": 1.0,           # after a reconnect: no command this long, then auto re-arm (task 17)
     },
 }
 
